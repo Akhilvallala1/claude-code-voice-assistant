@@ -299,6 +299,11 @@ class VoiceSession:
                     self._stt_pool.submit(self.stt.cancel)
                 if a.tentative:
                     self._barge_end_t = None
+                    if self.sm.state is State.THINKING and not self._reply_active and self._carry:
+                        # safety net: a rejected barge-in from THINKING superseded a transcript
+                        # that was never sent; send it now instead of hanging in THINKING
+                        carry, self._carry = self._carry, ""
+                        self._start_reply(carry)
                     continue
                 self.latency.current = None
                 if self.latency.turns:

@@ -118,3 +118,43 @@ async def test_wav_mode_no_speech_exits(tmp_path):
     s, _, _ = make_session(FakeBrain(), audio, exit_after_reply=True)
     res = await asyncio.wait_for(s.run(), 10)
     assert res.reason == "wav_done_no_speech"
+
+
+class _SlowFirstSTT(FakeSTT):
+    def transcribe(self, samples, sample_rate=16000):
+        if not self.calls:
+            import time
+            time.sleep(1.5)
+        return super().transcribe(samples, sample_rate)
+
+
+async def test_filler_while_stt_pending_in_thinking_still_sends_request(tmp_path):
+    # P1 regression: user ends N, STT for N is slow, a filler is spoken meanwhile
+    z = lambda s: np.zeros(int(s * SR), np.float32)  # noqa: E731
+    mic = np.concatenate([z(0.3), _speechlike(0.6), z(0.6), _speechlike(0.5), z(4.0)])
+    wav = tmp_path / "mic.wav"
+    write_wav(wav, mic, SR)
+    brain = FakeBrain([FakeReply(["<spoken>Here you go.</spoken>"])], delay_s=0.02)
+    audio = FileAudioIO(wav, 16000, tmp_path / "out.wav", ReferenceBuffer(), realtime=True, trailing_silence_s=4)
+    tc = TurnConfig(endpoint_ms=450, barge_in_ms=300, barge_in_grace_ms=300, min_speech_ms=120)
+    so = SessionOptions(warmup=False, quiet=False, turn=tc, exit_after_reply=True)
+    s = VoiceSession(brain, audio, EnergyVAD(0.02), _SlowFirstSTT(["list the files", "okay"]), FakeTTS(16000), so,
+                     reference=audio.playback.reference, out=io.StringIO())
+    await asyncio.wait_for(s.run(), 30)
+    assert brain.sent == ["list the files"]
+    assert brain.interrupts == 0
+
+
+async def test_rejected_barge_from_thinking_sends_carry_safety_net():
+    s, _, _ = make_session(FakeBrain(), NullAudioIO(16000, None, realtime=False))
+    from claude_code_voice_assistant.turn import State, UtteranceDiscarded
+    sent = []
+    s._start_reply = sent.append
+    s.sm.state = State.THINKING
+    s._carry = "list the files"
+    s._handle([UtteranceDiscarded("filler", tentative=True)])
+    assert sent == ["list the files"] and s._carry == ""
+    s._reply_active = True
+    s._carry = "more"
+    s._handle([UtteranceDiscarded("filler", tentative=True)])
+    assert sent == ["list the files"]  # reply active: nothing extra sent

@@ -157,12 +157,6 @@ def gate_transcript(text: str, end_phrases: tuple[str, ...] | list[str] = (), mi
     if barge and len(words) < barge_min_words and words[0] not in INTERRUPT_WORDS:
         return "too_short_for_barge_in"
     return None
-    words = t.split()
-    if all(w in FILLER_WORDS for w in words):
-        return "filler"
-    if len(words) < min_words:
-        return "too_short"
-    return None
 
 
 _PUNCT = str.maketrans("", "", string.punctuation)
@@ -216,6 +210,9 @@ class TurnStateMachine:
     _barge_text: str | None = None  # accepted barge-in transcript, sent once the brain has drained
     _reply_done_in_check: bool = False
     _cluster_start_t: float | None = None
+    # THINKING but STT for the user's utterance has not returned yet (no SendToBrain fired):
+    # speech in this window must not start a barge-in, or the pending transcript gets superseded.
+    _awaiting_transcript: bool = False
     history: list[tuple[float, State]] = field(default_factory=list)
 
     @property
@@ -295,7 +292,8 @@ class TurnStateMachine:
                 return self._barge_check(now)
             return []
         if st is State.THINKING:
-            if self.cfg.barge_in_while_thinking and self._speech_run_ms >= self.cfg.barge_in_ms:
+            if (self.cfg.barge_in_while_thinking and not self._awaiting_transcript
+                    and self._speech_run_ms >= self.cfg.barge_in_ms):
                 return self._barge_check(now)
             return []
         if st is State.BARGE_CHECK:
@@ -347,6 +345,7 @@ class TurnStateMachine:
         end = self._last_speech_t if self._last_speech_t is not None else now
         self._reset_runs()
         self._utt_start_t = None
+        self._awaiting_transcript = True
         self._go(State.THINKING, now)
         return [UtteranceEnded(end)]
 
@@ -412,6 +411,7 @@ class TurnStateMachine:
             return self._barge_transcript(text, now)
         if self.state is not State.THINKING:
             return []
+        self._awaiting_transcript = False
         t = text.strip()
         if not t or not any(c.isalnum() for c in t):
             self._go(State.LISTENING, now)
@@ -469,6 +469,7 @@ class TurnStateMachine:
             self._pending_end = None
             self._reset_runs()
             self._utt_start_t = None
+            self._awaiting_transcript = True
             self._go(State.THINKING, now)
             return [UtteranceEnded(end)]
         self._go(State.USER_SPEAKING, now)

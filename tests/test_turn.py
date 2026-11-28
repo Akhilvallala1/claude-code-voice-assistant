@@ -444,3 +444,29 @@ def test_two_word_junk_during_tool_use_does_not_interrupt():
     acts = d.call("on_transcript", "And you")  # what STT made of "and?" in the real-pipeline sim
     assert kinds(acts) == [UtteranceDiscarded, ResumePlayback]
     assert InterruptBrain not in kinds(d.actions)
+
+
+def test_speech_during_thinking_before_transcript_does_not_barge_in():
+    # P1 regression: STT for utterance N is still running; a filler must not supersede N
+    d = Driver(barge_in_ms=300, endpoint_ms=450)
+    d.frames(True, 400)
+    d.frames(False, 500)
+    assert d.sm.state is State.THINKING
+    acts = d.frames(True, 400)  # "okay" while N is still being transcribed
+    d.frames(False, 500)
+    assert acts == [] and d.sm.state is State.THINKING
+    acts = d.call("on_transcript", "list the files")
+    assert acts == [SendToBrain("list the files")]
+    assert PausePlayback not in kinds(d.actions) and InterruptBrain not in kinds(d.actions)
+
+
+def test_filler_during_thinking_after_send_pauses_resumes_without_interrupt():
+    d = Driver(barge_in_ms=300, endpoint_ms=450)
+    d.frames(True, 400)
+    d.frames(False, 500)
+    assert kinds(d.call("on_transcript", "list the files")) == [SendToBrain]
+    assert kinds(d.frames(True, 300)) == [PausePlayback, UtteranceStarted]
+    d.frames(False, 500)
+    assert kinds(d.call("on_transcript", "okay")) == [UtteranceDiscarded, ResumePlayback]
+    assert d.sm.state is State.THINKING
+    assert InterruptBrain not in kinds(d.actions) and StopPlayback not in kinds(d.actions)
