@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .config import PERMISSION_MODES, Config, load_config
+from .config import PERMISSION_MODES, Config, load_config, turn_timing
 from .models import REGISTRY, ModelError, ModelManager, cache_dir
 
 SUBCOMMANDS = ("talk", "models", "devices", "doctor", "install-command", "bench")
@@ -67,9 +67,10 @@ def _talk_args(p: argparse.ArgumentParser) -> None:
     g.add_argument("--vad-threshold", type=float, help="speech probability threshold (default 0.5)")
 
     g = p.add_argument_group("turn taking and barge-in")
-    g.add_argument("--endpoint-ms", type=int, help="silence that ends your utterance (default 350)")
-    g.add_argument("--min-speech-ms", type=int, help="speech needed to start an utterance (default 120)")
-    g.add_argument("--barge-in-ms", type=int, help="sustained speech that interrupts Claude while it talks (default 300)")
+    g.add_argument("--endpoint-ms", type=int, help="silence that ends your utterance (default 600)")
+    g.add_argument("--min-speech-ms", type=int, help="speech needed to start an utterance (default 300, 450 with --headphones)")
+    g.add_argument("--barge-in-ms", type=int, help="sustained speech that pauses Claude for a barge-in check (default 300, 500 with --headphones); "
+                   "Claude is only interrupted if the words are a real request, not a filler like 'okay'")
     g.add_argument("--barge-in-grace-ms", type=int, help="ignore barge-in during the first part of each reply (default 1000)")
     g.add_argument("--silence-timeout", dest="silence_timeout_s", type=float,
                    help="end the session after this many seconds of silence (default 300, 0 = never)")
@@ -86,8 +87,10 @@ def _talk_args(p: argparse.ArgumentParser) -> None:
     g.add_argument("--output-device", help="output device index or name")
     g.add_argument("--first-clause-chars", type=int,
                    help="start speaking the first clause (at , ; :) once it has this many characters (default 40, 0 = whole sentence)")
+    g.add_argument("--tool-status", dest="tool_status", action="store_const", const=True, default=None,
+                   help="also SPEAK short status lines while Claude uses tools (default: off; [tool: X] is always shown on screen)")
     g.add_argument("--no-tool-status", dest="tool_status", action="store_const", const=False, default=None,
-                   help="do not speak short status lines while Claude uses tools")
+                   help="do not speak tool status lines (default)")
 
     g = p.add_argument_group("diagnostics and headless test modes")
     g.add_argument("--latency", **T(), help="print a per-turn latency breakdown (also logged as JSONL in the cache dir)")
@@ -255,7 +258,17 @@ def _doctor_lines(model_dir: str | None) -> list[tuple[str, str, str]]:
         out.append((level, name, msg))
 
     v = sys.version_info
-    add("ok" if v >= (3, 10) else "FAIL", "python", f"{v.major}.{v.minor}.{v.micro}")
+    from .config import PYTHON_MAX, PYTHON_MIN, python_supported
+
+    pv = f"{v.major}.{v.minor}.{v.micro}"
+    if python_supported((v.major, v.minor)):
+        add("ok", "python", pv)
+    else:
+        lo, hi = f"{PYTHON_MIN[0]}.{PYTHON_MIN[1]}", f"{PYTHON_MAX[0]}.{PYTHON_MAX[1] - 1}"
+        add("FAIL", "python", f"{pv} is unsupported (supported: {lo} to {hi} inclusive). "
+            "Reinstall with: pipx install --python python3.12 "
+            "git+https://github.com/Akhilvallala1/claude-code-voice-assistant . "
+            "A cmake or sherpa-onnx build error during install usually means an unsupported Python.")
     try:
         import sounddevice as sd
 
@@ -408,7 +421,8 @@ def build_session(cfg: Config) -> tuple[Any, Any]:
         aec = make_echo_canceller(not cfg.headphones, cfg.aec_delay_ms or 0, warn=log)
     if headless:
         log(f"spoken audio -> {out_wav}")
-    tc = TurnConfig(min_speech_ms=cfg.min_speech_ms, endpoint_ms=cfg.endpoint_ms, barge_in_ms=cfg.barge_in_ms,
+    min_speech_ms, barge_in_ms = turn_timing(cfg)
+    tc = TurnConfig(min_speech_ms=min_speech_ms, endpoint_ms=cfg.endpoint_ms, barge_in_ms=barge_in_ms,
                     barge_in_grace_ms=cfg.barge_in_grace_ms, silence_timeout_s=cfg.silence_timeout_s,
                     end_phrases=tuple(cfg.end_phrases), hands_free=not cfg.push_to_talk)
     lat_log = Path(cfg.latency_log) if cfg.latency_log else (cache_dir() / "latency.jsonl" if cfg.latency else None)
@@ -450,7 +464,49 @@ def _start_ptt_thread(session: Any, loop: asyncio.AbstractEventLoop) -> None:
     threading.Thread(target=run, daemon=True, name="ccva-ptt").start()
 
 
+CONNECT_HINT = ("Hint: run 'claude' once and log in, or set CLAUDE_CODE_OAUTH_TOKEN from 'claude setup-token'. "
+                "Check --cwd.")
+
+
+def check_cwd(cfg: Config) -> str | None:
+    """Resolve --cwd in place. Returns an error line if it is not an existing directory."""
+    if cfg.cwd is None or cfg.fake:
+        return None
+    p = Path(cfg.cwd).expanduser()
+    try:
+        rp = p.resolve()
+    except OSError:
+        rp = p
+    if not rp.is_dir():
+        return f"claude-talk: --cwd folder not found: {cfg.cwd}"
+    cfg.cwd = str(rp)
+    return None
+
+
+def _is_connect_error(e: BaseException) -> bool:
+    from .session import BrainConnectError
+
+    if isinstance(e, BrainConnectError):
+        return True
+    try:
+        from claude_agent_sdk import CLIConnectionError, CLINotFoundError
+
+        return isinstance(e, (CLIConnectionError, CLINotFoundError))
+    except Exception:
+        return False
+
+
+def _connect_reason(e: BaseException) -> str:
+    cause = getattr(e, "cause", e)
+    msg = str(cause).strip().splitlines()[0] if str(cause).strip() else type(cause).__name__
+    return msg[:200].rstrip(".")
+
+
 def cmd_talk(cfg: Config) -> int:
+    err = check_cwd(cfg)
+    if err:
+        print(err, file=sys.stderr)
+        return 2
     session, reader = build_session(cfg)
 
     async def runner():
@@ -472,6 +528,11 @@ def cmd_talk(cfg: Config) -> int:
 
     try:
         result = asyncio.run(runner())
+    except Exception as e:
+        if not _is_connect_error(e):
+            raise
+        print(f"claude-talk: could not connect to Claude Code: {_connect_reason(e)}. {CONNECT_HINT}", file=sys.stderr)
+        return 2
     except KeyboardInterrupt:
         result = session.result
         result.session_id = result.session_id or session.brain.session_id

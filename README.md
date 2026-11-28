@@ -15,8 +15,10 @@ _Demo recording coming soon._
 ## Quickstart
 
 ```bash
-# Linux: sudo apt install libportaudio2      macOS: PortAudio ships with the sounddevice wheel
-pipx install claude-code-voice-assistant     # or: uv tool install claude-code-voice-assistant
+# macOS: brew install python@3.12
+# Linux: sudo apt install libportaudio2   (and use a 3.10–3.14 Python)
+pipx install --python python3.12 git+https://github.com/Akhilvallala1/claude-code-voice-assistant
+# or: uv tool install --python 3.12 git+https://github.com/Akhilvallala1/claude-code-voice-assistant
 claude-talk doctor                           # audio devices, models, echo cancellation, Claude login
 claude-talk models fetch                     # optional: pre-download defaults (~135 MB)
 claude-talk --cwd ~/my/project               # start talking
@@ -33,12 +35,16 @@ claude-talk --continue                   # continue the most recent session in -
 claude-talk install-command [--project]  # installs the /talk slash command
 ```
 
+### Troubleshooting install
+
+If install fails with `cmake not found`, a sherpa-onnx source build, or "Failed to build sherpa-onnx", pipx/uv picked an unsupported Python (3.15+ has no sherpa-onnx 1.x wheel). Install CPython 3.12 and pass `--python python3.12` (pipx) or `--python 3.12` (uv). Supported range: Python 3.10 to 3.14 inclusive.
+
 ## How it works
 
 ```mermaid
 flowchart LR
     Mic[Mic] --> AEC[WebRTC AEC]
-    AEC --> VAD[Silero VAD<br/>350 ms endpoint]
+    AEC --> VAD[Silero VAD<br/>600 ms endpoint]
     VAD --> STT[Moonshine STT]
     STT --> SDK[Claude Agent SDK<br/>persistent session]
     SDK -->|streamed text| Split[spoken summary<br/>sentence splitter]
@@ -48,11 +54,13 @@ flowchart LR
     VAD -. barge-in: speech during playback .-> TTS
 ```
 
-Playback is fed back to the echo canceller as a reference. If you speak for about 300 ms while Claude is talking (after a 1 s grace period at the start of each reply), playback stops and your new utterance is taken.
+Playback is fed back to the echo canceller as a reference. Barge-in is two-phase: if you speak for about 300 ms while Claude is talking or working (500 ms with `--headphones`, after a 1 s grace at the start of each reply), playback **pauses** and your words are transcribed. Only a real request (2+ words, not a filler like "okay", "and?", "so?") stops playback and interrupts Claude. Fillers and noise are ignored and the reply resumes where it paused. The same transcript gate applies to every turn.
+
+The mic is opened at the device's native rate (often 48 or 44.1 kHz), downmixed to mono and resampled to 16 kHz with an anti-alias filter. Each utterance keeps 400 ms of audio from before speech was detected, and quiet utterances get up to 12 dB of gain before STT. Tool use is shown on screen as `[tool: Bash]`; spoken tool announcements are off unless you pass `--tool-status`. Claude speaks only the last `<spoken>` summary of each turn, once.
 
 ## Latency (measured, not promised)
 
-End of speech to first audio, final defaults, 10 turns (4 cold + 6 warm) on an 8 vCPU x86_64 box, CPU only. Input wavs were fed in real time, and the 350 ms endpoint wait is included.
+End of speech to first audio, final defaults, 10 turns (4 cold + 6 warm) on an 8 vCPU x86_64 box, CPU only. Input wavs were fed in real time, and the 350 ms endpoint wait is included. These numbers predate 0.1.1, which raised the default endpoint to 600 ms so a natural pause does not split a sentence (about +250 ms).
 
 | | median | p90 |
 |---|---|---|
@@ -66,11 +74,11 @@ End of speech to first audio, final defaults, 10 turns (4 cold + 6 warm) on an 8
 
 | part | default | alternatives |
 |---|---|---|
-| VAD | Silero VAD, 350 ms endpoint | `ten-vad` |
+| VAD | Silero VAD, 600 ms endpoint, 400 ms pre-roll | `ten-vad`, `--endpoint-ms` |
 | STT | `moonshine-base-en` (~111 MB) | `moonshine-tiny-en`, `whisper-*`, `streaming-zipformer` (opt-in) |
 | TTS | `piper-lessac-medium` (~21 MB) | `piper-amy-low`, `kokoro-en` (too slow on CPU) |
 | Echo cancel | WebRTC AEC3 (livekit) | `--headphones` to skip |
-| Barge-in | ~300 ms of speech, 1 s grace | `--barge-in-ms`, `--barge-in-grace-ms` |
+| Barge-in | two-phase: ~300 ms of speech (500 ms with `--headphones`) after a 1 s grace pauses playback; Claude is interrupted only if the words are a real request | `--barge-in-ms`, `--barge-in-grace-ms` |
 
 Models download on first run into `~/.cache/claude-code-voice-assistant/models` (about 135 MB for the defaults).
 

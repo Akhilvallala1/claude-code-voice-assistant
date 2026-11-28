@@ -71,3 +71,13 @@ Push-to-talk is a terminal **toggle** (Enter to start, Enter to send). A portabl
   - Turns that are barged in during playout are still logged.
   - If the user keeps talking right after a premature endpoint (before any reply audio), the earlier words are prepended to the next utterance.
 - `--brain cli` works for real but adds about 800 ms per turn, because each turn spawns a `claude -p` process. The SDK brain is the default.
+- Python range is `>=3.10,<3.15`. On PyPI (checked 2026-11-28), sherpa-onnx 1.13.8 ships cp310 to cp314 wheels for macOS arm64, Linux x86_64 and Linux aarch64 and no cp315 wheel; the other dependencies are py3-none wheels or have wheels across that range. The cap is `<3.15` rather than `<3.14` because 3.14 wheels exist on all three platforms.
+
+## 9. Turn gates after the first macOS run (0.1.1)
+
+- Problem: with min speech 120 ms and immediate barge-in, breaths and short fillers became turns ("Okay", "And?", "Sales") and stopped tools and replies before STT had even run.
+- Barge-in is now two-phase. VAD only pauses playback. The brain is interrupted after the transcript passes `gate_transcript` (3+ words, or 2+ starting with stop/wait/no/cancel). A rejected transcript resumes playback with no new grace window.
+- Endpoint 600 ms: on the capture bench (48 utterances, 6 voices, 48 kHz noisy stereo, 0.45 s mid-sentence pause) 350 ms split 12/48 utterances and 600 ms split 0/48. That costs about 250 ms of latency. If a pause is longer, the earlier words are still carried into the next request.
+- STT stays `moonshine-base-en`. Capture bench WER with the new path: moonshine-base 3.6% (decode median 31 to 143 ms, under load), moonshine-tiny 3.7%, whisper-tiny 8.6%, whisper-base 5.4% (144 to 420 ms). The old settings gave moonshine-base 6.1%. The cached models are accurate enough, so no larger model was downloaded.
+- Gain normalization helps whisper (base: 26.9% without it, 5.4% with it) and is neutral for moonshine (2.9% vs 3.6%, within noise on 48 clips). It stays on.
+- Speak once: tag content is held until the turn ends and only the last tag is spoken. The cost is that speech no longer starts while the tag is still streaming. With the default speak position `end`, the tag is the last thing in the reply, so the delay is small.

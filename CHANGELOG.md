@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.1 (unreleased)
+
+- `requires-python` is now `>=3.10,<3.15`. sherpa-onnx 1.x has no wheels for Python 3.15, so pipx/uv on a too-new default Python fell back to a source build that failed with `cmake` not found.
+- README Quickstart installs from GitHub with a pinned Python 3.12 (`pipx install --python python3.12 git+...`), plus a short install troubleshooting note.
+- `claude-talk doctor` fails on Python outside 3.10 to 3.14 and prints the fix.
+- Fixes from the first real macOS run (junk turns, interrupted tools, double speech):
+  - Two-phase barge-in: speech while Claude talks or works only **pauses** playback. Claude is interrupted only after the transcript passes the gate; fillers resume playback and are dropped.
+  - Transcript gate on every voice turn: empty, filler-only ("and?", "okay", "so?", "and you", "thank you") and 1-word transcripts are ignored. A barge-in needs 3+ words, or 2+ starting with stop/wait/no/cancel. End phrases always pass.
+  - Defaults: min speech 300 ms (450 with `--headphones`), barge-in 300 ms (500 with `--headphones`), endpoint 600 ms (was 350, which split natural pauses), pre-roll 400 ms (was 250). The utterance start also reaches back over short gaps so a leading "Stop," is kept.
+  - Mic capture opens the device at its native rate (often 48 kHz), averages channels, low-pass filters and resamples to 16 kHz. Quiet utterances get up to 12 dB of gain before STT.
+  - Only the last `<spoken>` tag of a turn is spoken, once. Backup speech never runs when a tag was found or speech was already queued. Repeated sentences are dropped.
+  - Spoken tool announcements are off by default (`--tool-status` to enable). `[tool: X]` is still shown.
+  - No blank `Claude:` line. `[interrupted]` is printed only if a reply had started.
+  - A missing `--cwd` prints one line and exits 2. A failed connection to Claude Code prints one line with a login hint instead of a traceback.
+  - New `scripts/sim_session.py` (multi-turn real pipeline sim with fillers) and `scripts/stt_capture_bench.py`.
+
 ## 0.1.0 (unreleased)
 
 - First version of `claude-talk`: hands-free two-way spoken sessions with Claude Code on a subscription, plus a `/talk` slash command (`claude-talk install-command`).

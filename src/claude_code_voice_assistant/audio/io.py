@@ -36,6 +36,7 @@ class PlaybackBuffer:
         self._offset = 0
         self._queued = 0
         self._playing = False
+        self._paused = False
         self._ref_rs = StreamResampler(sample_rate, SR)
         self.on_start: Callable[[], None] | None = None  # first real sample of a burst written
         self.on_idle: Callable[[], None] | None = None  # queue ran dry after playing
@@ -55,12 +56,27 @@ class PlaybackBuffer:
             self._chunks.clear()
             self._offset = 0
             self._queued = 0
+            self._paused = False
             was = self._playing
             self._playing = False
         if self.reference is not None:
             self.reference.clear()
         if was and self.on_idle:
             self.on_idle()
+
+    def pause(self) -> None:
+        """Output silence but keep everything queued (barge-in phase 1)."""
+        with self._lock:
+            self._paused = True
+
+    def resume(self) -> None:
+        with self._lock:
+            self._paused = False
+
+    @property
+    def paused(self) -> bool:
+        with self._lock:
+            return self._paused
 
     @property
     def queued_samples(self) -> int:
@@ -78,7 +94,7 @@ class PlaybackBuffer:
         got = 0
         fire_start = fire_idle = False
         with self._lock:
-            while got < n and self._chunks:
+            while got < n and self._chunks and not self._paused:
                 c = self._chunks[0]
                 take = min(n - got, len(c) - self._offset)
                 out[got : got + take] = c[self._offset : self._offset + take]
@@ -91,7 +107,7 @@ class PlaybackBuffer:
             if got and not self._playing:
                 self._playing = True
                 fire_start = True
-            elif not got and self._playing:
+            elif not got and self._playing and not self._paused:
                 self._playing = False
                 fire_idle = True
             self.samples_played += got
@@ -247,13 +263,28 @@ class SoundDeviceAudioIO:
         self._out = None
         self.status_errors = 0
 
+    def _input_format(self) -> tuple[int, int]:
+        """Native sample rate and channel count of the input device (fallback 48 kHz)."""
+        sr, ch = 48000, 1
+        try:
+            info = self._sd.query_devices(self.input_device, "input")
+            sr = int(round(float(info.get("default_samplerate") or 48000))) or 48000
+            ch = max(1, min(2, int(info.get("max_input_channels") or 1)))
+        except Exception:
+            pass
+        return sr, ch
+
     def start(self, on_mic_frame: MicCallback) -> None:
         sd = self._sd
+        in_sr, in_ch = self._input_format()
+        self.input_sample_rate, self.input_channels = in_sr, in_ch
+        conv = MicConverter(in_sr)
 
         def in_cb(indata, frames, t, status):
             if status:
                 self.status_errors += 1
-            on_mic_frame(indata[:, 0].copy())
+            for f in conv.process(indata):
+                on_mic_frame(f)
 
         def out_cb(outdata, frames, t, status):
             if status:
@@ -263,7 +294,7 @@ class SoundDeviceAudioIO:
         self._out = sd.OutputStream(samplerate=self.playback.sample_rate, channels=1, dtype="float32",
                                     blocksize=self.playback.sample_rate // 100, device=self.output_device,
                                     callback=out_cb, latency="low")
-        self._in = sd.InputStream(samplerate=SR, channels=1, dtype="float32", blocksize=FRAME,
+        self._in = sd.InputStream(samplerate=in_sr, channels=in_ch, dtype="float32", blocksize=in_sr // 100,
                                   device=self.input_device, callback=in_cb, latency="low")
         self._out.start()
         self._in.start()
@@ -288,6 +319,41 @@ class SoundDeviceAudioIO:
     @property
     def mic_finished(self) -> bool:
         return False
+
+
+class MicConverter:
+    """Device input blocks (any rate, 1..N channels) -> 16 kHz mono 160-sample frames.
+
+    Downmixes by averaging channels (not just channel 0), resamples with a stateful
+    :class:`StreamResampler` and re-blocks into exact 10 ms frames.
+    """
+
+    def __init__(self, in_sr: int, taps: int = 63) -> None:
+        self.in_sr = in_sr
+        self._rs = StreamResampler(in_sr, SR)
+        self._pending = np.zeros(0, dtype=np.float32)
+        # anti-alias low-pass (windowed sinc, ~7.2 kHz) before the linear decimation
+        self._fir: np.ndarray | None = None
+        if in_sr > SR:
+            fc = 7200.0 / in_sr
+            k = np.arange(taps) - (taps - 1) / 2
+            h = 2 * fc * np.sinc(2 * fc * k) * np.blackman(taps)
+            self._fir = (h / h.sum()).astype(np.float32)
+            self._hist = np.zeros(taps - 1, dtype=np.float32)
+
+    def process(self, block: np.ndarray) -> list[np.ndarray]:
+        x = np.asarray(block, dtype=np.float32)
+        mono = (x.mean(axis=1) if x.ndim == 2 else x.reshape(-1)).astype(np.float32)
+        if self._fir is not None and len(mono):
+            ext = np.concatenate([self._hist, mono])
+            mono = np.convolve(ext, self._fir, mode="valid").astype(np.float32)
+            self._hist = ext[-(len(self._fir) - 1):]
+        y = self._rs.process(mono)
+        buf = np.concatenate([self._pending, y]) if len(self._pending) else y
+        n = len(buf) // FRAME
+        out = [buf[i * FRAME:(i + 1) * FRAME].copy() for i in range(n)]
+        self._pending = buf[n * FRAME:].copy()
+        return out
 
 
 def _dev(d: str | int | None):

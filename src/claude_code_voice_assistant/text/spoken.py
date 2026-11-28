@@ -26,7 +26,8 @@ class SpokenTagParser:
     The tag may be split across arbitrary delta boundaries. Tags that appear
     inside fenced code blocks (```), or inline code (`) are ignored, so code
     containing the literal string ``<spoken>`` is not spoken. Multiple tags are
-    supported (all are spoken, in order). Tag matching is case-insensitive.
+    supported: ``tag_texts`` keeps each tag's content separately so the session can
+    speak only the last one. Tag matching is case-insensitive.
     """
 
     _buf: str = ""
@@ -36,6 +37,7 @@ class SpokenTagParser:
     _in_inline: bool = False
     _line_start: bool = True
     full_text: list[str] = field(default_factory=list)
+    tag_texts: list[str] = field(default_factory=list)  # content of each <spoken> tag, in order
 
     def feed(self, delta: str) -> SpokenChunk:
         self.full_text.append(delta)
@@ -84,6 +86,7 @@ class SpokenTagParser:
                     else:
                         self.inside = True
                         self.found = True
+                        self.tag_texts.append("")
                     i += len(tag)
                     continue
                 if tag.startswith(low) and i + len(low) == n and not final:
@@ -111,6 +114,8 @@ class SpokenTagParser:
         out.visible += s
         if self.inside:
             out.spoken += s
+            if self.tag_texts:
+                self.tag_texts[-1] += s
         else:
             out.display += s
 

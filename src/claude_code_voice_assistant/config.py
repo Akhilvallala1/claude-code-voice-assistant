@@ -13,6 +13,17 @@ if sys.version_info >= (3, 11):
 else:  # pragma: no cover
     import tomli as tomllib
 
+# Supported interpreters: min inclusive, max exclusive. Must match requires-python in
+# pyproject.toml (checked by tests). sherpa-onnx 1.x has no cp315 wheel, so 3.15+
+# falls back to a source build that needs cmake.
+PYTHON_MIN = (3, 10)
+PYTHON_MAX = (3, 15)
+
+
+def python_supported(version: tuple[int, ...]) -> bool:
+    return PYTHON_MIN <= tuple(version[:2]) < PYTHON_MAX
+
+
 PERMISSION_MODES = ("default", "acceptEdits", "plan", "bypassPermissions", "dontAsk", "auto")
 
 
@@ -40,9 +51,9 @@ class Config:
     num_threads: int = 4
     vad_threshold: float = 0.5
     # turn taking
-    endpoint_ms: int = 350
-    min_speech_ms: int = 120
-    barge_in_ms: int = 300
+    endpoint_ms: int = 600  # natural mid-sentence pauses must not split a turn
+    min_speech_ms: int | None = None  # None: 450 with --headphones, else 300
+    barge_in_ms: int | None = None  # None: 500 with --headphones, else 300
     barge_in_grace_ms: int = 1000
     silence_timeout_s: float = 300.0
     end_phrases: list[str] = field(default_factory=lambda: ["end talk", "stop talking", "goodbye"])
@@ -54,7 +65,7 @@ class Config:
     input_device: str | None = None
     output_device: str | None = None
     # speech output
-    tool_status: bool = True
+    tool_status: bool = False  # spoken tool announcements (always shown on screen)
     tool_status_interval_s: float = 4.0
     max_backup_sentences: int = 3
     max_sentence_chars: int = 220
@@ -152,6 +163,13 @@ def load_config(cli: dict[str, Any] | None = None, env: dict[str, str] | None = 
             setattr(cfg, k, v)
     validate(cfg)
     return cfg
+
+
+def turn_timing(cfg: Config) -> tuple[int, int]:
+    """Effective (min_speech_ms, barge_in_ms): headphones mode uses stricter gates."""
+    ms = cfg.min_speech_ms if cfg.min_speech_ms is not None else (450 if cfg.headphones else 300)
+    bi = cfg.barge_in_ms if cfg.barge_in_ms is not None else (500 if cfg.headphones else 300)
+    return ms, bi
 
 
 def validate(cfg: Config) -> None:

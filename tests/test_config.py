@@ -9,7 +9,14 @@ def test_defaults():
     c = load_config({}, env={}, use_file=False)
     assert c == Config()
     assert c.permission_mode == "plan" and c.brain == "sdk" and c.speak_position == "end"
-    assert c.barge_in_ms == 300 and c.barge_in_grace_ms == 1000
+    assert c.barge_in_grace_ms == 1000 and c.tool_status is False
+    from claude_code_voice_assistant.config import turn_timing
+
+    assert turn_timing(c) == (300, 300)
+    c.headphones = True
+    assert turn_timing(c) == (450, 500)
+    c.min_speech_ms, c.barge_in_ms = 200, 250  # explicit flags still win
+    assert turn_timing(c) == (200, 250)
 
 
 def test_precedence_cli_over_env_over_file(tmp_path):

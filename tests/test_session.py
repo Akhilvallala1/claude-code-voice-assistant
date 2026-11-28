@@ -23,7 +23,7 @@ def make_session(brain, audio, **opts):
     tts = FakeTTS(16000)
     so = SessionOptions(warmup=False, quiet=False, **opts)
     out = io.StringIO()
-    s = VoiceSession(brain, audio, EnergyVAD(0.02), FakeSTT(["first question", "second question"]), tts, so,
+    s = VoiceSession(brain, audio, EnergyVAD(0.02), FakeSTT(["first question", "the second question"]), tts, so,
                      reference=getattr(audio.playback, "reference", None), out=out)
     return s, tts, out
 
@@ -38,7 +38,8 @@ async def test_text_mode_speaks_only_spoken_tag_sentence_by_sentence(tmp_path):
     res = await asyncio.wait_for(s.run(reader(["find the bug", "goodbye"])), 10)
     assert res.reason == "end_phrase"
     assert brain.sent == ["find the bug"]
-    assert tts.spoken == ["Reading files.", "I found the bug.", "It was a typo in the parser."]
+    assert tts.spoken == ["I found the bug.", "It was a typo in the parser."]  # tool status is not spoken by default
+    assert "[tool: Read]" in out.getvalue()
     assert res.session_id == "fake-session-0001"
     text = out.getvalue()
     assert "print(1)" in text and "I found the bug." in text and "<spoken>" not in text
@@ -90,20 +91,21 @@ async def test_wav_mode_barge_in_while_streaming_interrupts_drains_and_resends(t
     first = FakeReply(["<spoken>This answer starts right away. ", "It keeps going for a while. "]
                       + ["and on "] * 200 + ["</spoken>"])
     brain, tts, out, res, s = await _run_barge(tmp_path, first)
-    assert brain.sent == ["first question", "second question"]
+    # barge-in before any reply audio: the earlier words are carried into the new request
+    assert len(brain.sent) == 2 and brain.sent[1].endswith("the second question")
     log = brain.log
-    assert log.index("interrupt") < log.index("drained") < log.index("send:second question")
+    assert log.index("interrupt") < log.index("drained") < log.index("send:" + brain.sent[1])
     assert "[interrupted]" in out.getvalue()
     assert tts.spoken[-1] == "Short second answer."
     assert res.reason == "wav_done"
-    assert s.result.transcripts == ["first question", "second question"]
+    assert s.result.transcripts == ["first question", "the second question"]
 
 
 async def test_wav_mode_barge_in_during_playout_after_stream_finished(tmp_path):
     # streaming finished quickly; only the audio is still playing: stop playback, nothing to interrupt
     long_spoken = " ".join(["This is a long spoken answer that keeps going."] * 6)
     brain, tts, out, res, s = await _run_barge(tmp_path, FakeReply(["<spoken>", long_spoken, "</spoken>"]))
-    assert brain.sent == ["first question", "second question"]
+    assert brain.sent == ["first question", "the second question"]
     assert brain.interrupts == 0
     assert tts.spoken[-1] == "Short second answer."
     assert res.reason == "wav_done"

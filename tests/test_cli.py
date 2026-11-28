@@ -26,7 +26,7 @@ def test_talk_flags_map_to_config():
 
 def test_no_aec_alias_and_unset_flags_keep_defaults():
     cfg = cli.config_from_args(cli.parse(["talk", "--no-aec", "--no-config"]), env={})
-    assert cfg.headphones is True and cfg.permission_mode == "plan" and cfg.tool_status is True
+    assert cfg.headphones is True and cfg.permission_mode == "plan" and cfg.tool_status is False
 
 
 def test_bad_permission_mode_rejected():

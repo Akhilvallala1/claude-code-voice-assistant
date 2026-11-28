@@ -191,7 +191,7 @@ async def test_interrupted_turn_that_never_drains_is_abandoned_and_brain_reset(t
     audio = FileAudioIO(wav, 16000, None, ReferenceBuffer(), realtime=True, trailing_silence_s=3.0)
     so = SessionOptions(warmup=False, exit_after_reply=True, drain_timeout_s=0.5,
                         turn=TurnConfig(endpoint_ms=300, barge_in_ms=300))
-    s = VoiceSession(brain, audio, EnergyVAD(0.02), FakeSTT(["one", "two"]), FakeTTS(16000), so, out=io.StringIO())
+    s = VoiceSession(brain, audio, EnergyVAD(0.02), FakeSTT(["one more", "two more please"]), FakeTTS(16000), so, out=io.StringIO())
     res = await asyncio.wait_for(s.run(), 30)
     assert brain.resets == 1
-    assert brain.sent[-1].endswith("two") and res.reason == "wav_done"
+    assert brain.sent[-1].endswith("two more please") and res.reason == "wav_done"
