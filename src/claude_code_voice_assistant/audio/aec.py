@@ -1,0 +1,154 @@
+"""Acoustic echo cancellation fed with the exact playback reference.
+
+Backend: the WebRTC AudioProcessingModule (AEC3) bundled in the ``livekit``
+wheel (``livekit.rtc.AudioProcessingModule``), which ships prebuilt binaries for
+Linux, macOS and Windows. See docs/DECISIONS.md for the evaluation.
+
+Data flow::
+
+    output callback --(exact samples written, resampled to 16 kHz)--> ReferenceBuffer
+    mic frame (10 ms) + one reference frame (10 ms) --> EchoCanceller.process --> cleaned frame
+
+The ``ReferenceBuffer`` keeps the far-end signal in 10 ms frames. An optional
+``offset_ms`` delays the reference (adds leading silence) to compensate for a
+known device latency when the AEC's internal delay estimator needs help; the
+measured output+input latency is also passed to ``set_stream_delay_ms``.
+"""
+
+from __future__ import annotations
+
+import threading
+from collections import deque
+from typing import Protocol
+
+import numpy as np
+
+SR = 16000
+FRAME = 160  # 10 ms at 16 kHz
+
+
+class ReferenceBuffer:
+    """Thread-safe FIFO of 16 kHz far-end samples, popped in 10 ms frames."""
+
+    def __init__(self, offset_ms: float = 0.0, max_seconds: float = 2.0) -> None:
+        self._lock = threading.Lock()
+        self._q: deque[np.ndarray] = deque()
+        self._partial = np.zeros(0, dtype=np.float32)
+        self._max_frames = int(max_seconds * SR / FRAME)
+        self.offset_ms = offset_ms
+        self.dropped = 0
+        self._primed = False
+
+    def _prime(self) -> None:
+        n = int(round(self.offset_ms * SR / 1000.0))
+        if n > 0:
+            self._push_locked(np.zeros(n, dtype=np.float32))
+        self._primed = True
+
+    def push(self, samples16k: np.ndarray) -> None:
+        with self._lock:
+            if not self._primed:
+                self._prime()
+            self._push_locked(np.asarray(samples16k, dtype=np.float32))
+
+    def _push_locked(self, x: np.ndarray) -> None:
+        buf = np.concatenate([self._partial, x]) if len(self._partial) else x
+        n = len(buf) // FRAME
+        for i in range(n):
+            self._q.append(buf[i * FRAME : (i + 1) * FRAME].copy())
+        self._partial = buf[n * FRAME :].copy()
+        while len(self._q) > self._max_frames:
+            self._q.popleft()
+            self.dropped += 1
+
+    def pop_frame(self) -> np.ndarray:
+        """Next 10 ms reference frame, or silence if the far end is idle."""
+        with self._lock:
+            if self._q:
+                return self._q.popleft()
+        return np.zeros(FRAME, dtype=np.float32)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._q.clear()
+            self._partial = np.zeros(0, dtype=np.float32)
+            self._primed = False
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._q)
+
+
+class EchoCanceller(Protocol):
+    available: bool
+
+    def process(self, mic: np.ndarray, ref: np.ndarray) -> np.ndarray: ...
+
+    def set_delay_ms(self, ms: int) -> None: ...
+
+
+class NullEchoCanceller:
+    """Pass-through (headphones mode, or AEC library unavailable)."""
+
+    available = False
+
+    def process(self, mic: np.ndarray, ref: np.ndarray) -> np.ndarray:
+        return mic
+
+    def set_delay_ms(self, ms: int) -> None:
+        pass
+
+
+def _to_i16(x: np.ndarray) -> np.ndarray:
+    return (np.clip(x, -1.0, 1.0) * 32767.0).astype(np.int16)
+
+
+class WebRtcEchoCanceller:
+    """WebRTC AEC3 via livekit.rtc.AudioProcessingModule (10 ms, 16 kHz, mono)."""
+
+    available = True
+
+    def __init__(self, noise_suppression: bool = False, high_pass: bool = True, delay_ms: int = 0) -> None:
+        from livekit import rtc  # imported lazily: optional at runtime
+
+        self._rtc = rtc
+        self._apm = rtc.AudioProcessingModule(
+            echo_cancellation=True, noise_suppression=noise_suppression, high_pass_filter=high_pass,
+            auto_gain_control=False,
+        )
+        self.set_delay_ms(delay_ms)
+
+    def set_delay_ms(self, ms: int) -> None:
+        self._apm.set_stream_delay_ms(int(max(0, ms)))
+
+    def process(self, mic: np.ndarray, ref: np.ndarray) -> np.ndarray:
+        rtc = self._rtc
+        r = _to_i16(ref)
+        m = _to_i16(mic)
+        rf = rtc.AudioFrame(r.tobytes(), SR, 1, FRAME)
+        self._apm.process_reverse_stream(rf)
+        mf = rtc.AudioFrame(m.tobytes(), SR, 1, FRAME)
+        self._apm.process_stream(mf)
+        out = np.frombuffer(bytes(mf.data), dtype=np.int16)
+        return out.astype(np.float32) / 32768.0
+
+
+def aec_backend_available() -> tuple[bool, str]:
+    try:
+        from livekit import rtc
+
+        rtc.AudioProcessingModule(echo_cancellation=True)
+        return True, "livekit.rtc.AudioProcessingModule (WebRTC AEC3)"
+    except Exception as e:  # ImportError or native load failure
+        return False, f"unavailable ({type(e).__name__}: {e})"
+
+
+def make_echo_canceller(enabled: bool, delay_ms: int = 0, warn=print) -> EchoCanceller:
+    if not enabled:
+        return NullEchoCanceller()
+    try:
+        return WebRtcEchoCanceller(delay_ms=delay_ms)
+    except Exception as e:
+        warn(f"warning: echo cancellation unavailable ({type(e).__name__}: {e}); continuing without AEC. "
+             "Barge-in will only work reliably with headphones (--headphones).")
+        return NullEchoCanceller()

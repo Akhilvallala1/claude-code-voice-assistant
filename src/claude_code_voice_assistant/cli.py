@@ -1,0 +1,505 @@
+"""claude-talk command line interface."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+from importlib import resources
+from pathlib import Path
+from typing import Any
+
+from . import __version__
+from .config import PERMISSION_MODES, Config, load_config
+from .models import REGISTRY, ModelError, ModelManager, cache_dir
+
+SUBCOMMANDS = ("talk", "models", "devices", "doctor", "install-command", "bench")
+
+ABOUT = """\
+claude-talk: a hands-free, two-way SPOKEN assistant for Claude Code. You talk, Claude Code
+answers out loud, and you can interrupt it mid-sentence (barge-in). Speech recognition, voice
+activity detection and speech synthesis run locally (sherpa-onnx); the brain is your normal
+Claude Code subscription via the Claude Agent SDK. This is NOT Claude Code's built-in /voice
+dictation feature.
+
+Running `claude-talk` with no subcommand is the same as `claude-talk talk` (the /talk entry).
+"""
+
+PERMISSION_HELP = (
+    "Claude Code permission mode (default: plan = read-only, Claude can look but not change anything). "
+    "acceptEdits lets Claude EDIT FILES from voice requests without asking; bypassPermissions lets it "
+    "edit files AND RUN ANY COMMAND without asking. Speech recognition can mishear you, so only use "
+    "those in a disposable checkout or with version control."
+)
+
+
+def _talk_args(p: argparse.ArgumentParser) -> None:
+    T = lambda: dict(action="store_const", const=True, default=None)  # noqa: E731
+    g = p.add_argument_group("Claude Code (brain)")
+    g.add_argument("--cwd", help="working directory for Claude Code (default: current directory)")
+    g.add_argument("--permission-mode", choices=PERMISSION_MODES, help=PERMISSION_HELP)
+    g.add_argument("--model", help="Claude model alias or name (default: Claude Code's default)")
+    g.add_argument("--allowed-tools", type=_csv, help="comma separated tools to allow, e.g. Read,Grep,Glob")
+    g.add_argument("--disallowed-tools", type=_csv, help="comma separated tools to forbid, e.g. Bash,WebFetch")
+    g.add_argument("--resume", metavar="SESSION_ID", help="attach to an existing Claude Code session by id")
+    g.add_argument("--continue", dest="continue_session", **T(),
+                   help="continue the most recent Claude Code session in --cwd")
+    g.add_argument("--brain", choices=("sdk", "cli"), help="sdk = Claude Agent SDK (default); cli = `claude -p` stream-json fallback")
+    g.add_argument("--claude-cli", metavar="PATH", help="claude executable for --brain cli (default: claude)")
+    g.add_argument("--speak-position", choices=("end", "start"),
+                   help="where Claude puts its <spoken> summary: end (default) or start (lower latency on long replies)")
+
+    g = p.add_argument_group("speech engines (local, sherpa-onnx)")
+    g.add_argument("--provider", choices=("auto", "cpu", "cuda"), help="onnxruntime provider (default: auto)")
+    g.add_argument("--model-dir", help="model cache directory (default: ~/.cache/claude-code-voice-assistant/models, env CCVA_MODEL_DIR)")
+    ids = lambda k: ", ".join(s.id for s in REGISTRY.values() if s.kind == k)  # noqa: E731
+    g.add_argument("--stt-model", "--stt", dest="stt_model", help=f"speech-to-text model: {ids('stt')}")
+    g.add_argument("--tts-model", "--tts", dest="tts_model", help=f"text-to-speech voice: {ids('tts')}")
+    g.add_argument("--vad-model", help=f"voice activity detector: {ids('vad')}")
+    g.add_argument("--tts-speed", type=float, help="speech rate multiplier (default 1.0)")
+    g.add_argument("--tts-speaker", type=int, help="speaker id for multi-speaker voices (default 0)")
+    g.add_argument("--threads", dest="num_threads", type=int, help="threads per model (default 4)")
+    g.add_argument("--vad-threshold", type=float, help="speech probability threshold (default 0.5)")
+
+    g = p.add_argument_group("turn taking and barge-in")
+    g.add_argument("--endpoint-ms", type=int, help="silence that ends your utterance (default 350)")
+    g.add_argument("--min-speech-ms", type=int, help="speech needed to start an utterance (default 120)")
+    g.add_argument("--barge-in-ms", type=int, help="sustained speech that interrupts Claude while it talks (default 300)")
+    g.add_argument("--barge-in-grace-ms", type=int, help="ignore barge-in during the first part of each reply (default 1000)")
+    g.add_argument("--silence-timeout", dest="silence_timeout_s", type=float,
+                   help="end the session after this many seconds of silence (default 300, 0 = never)")
+    g.add_argument("--end-phrase", dest="end_phrases", action="append",
+                   help="spoken phrase that ends the session (repeatable; default: end talk, stop talking, goodbye)")
+    g.add_argument("--push-to-talk", **T(), help="press Enter to start talking and Enter again to stop (instead of hands-free)")
+
+    g = p.add_argument_group("audio")
+    g.add_argument("--headphones", "--no-aec", dest="headphones", **T(),
+                   help="skip echo cancellation (use with headphones)")
+    g.add_argument("--aec-delay-ms", type=int, help="playback->mic delay hint for AEC (default: measured device latency)")
+    g.add_argument("--aec-ref-offset-ms", type=float, help="extra delay applied to the AEC reference signal (default 0)")
+    g.add_argument("--input-device", help="input device index or name (see `claude-talk devices`)")
+    g.add_argument("--output-device", help="output device index or name")
+    g.add_argument("--first-clause-chars", type=int,
+                   help="start speaking the first clause (at , ; :) once it has this many characters (default 40, 0 = whole sentence)")
+    g.add_argument("--no-tool-status", dest="tool_status", action="store_const", const=False, default=None,
+                   help="do not speak short status lines while Claude uses tools")
+
+    g = p.add_argument_group("diagnostics and headless test modes")
+    g.add_argument("--latency", **T(), help="print a per-turn latency breakdown (also logged as JSONL in the cache dir)")
+    g.add_argument("--latency-log", help="JSONL latency log path")
+    g.add_argument("--text", **T(), help="type messages instead of speaking (no microphone needed)")
+    g.add_argument("--wav", metavar="FILE.wav", help="use a wav file as the microphone, exit after the reply")
+    g.add_argument("--out-wav", metavar="FILE.wav", help="write spoken audio to a wav instead of the speakers")
+    g.add_argument("--fake", **T(), help="dry run with fake brain/STT/TTS/VAD (no models, no Claude)")
+    g.add_argument("--quiet", **T(), help="less console output")
+    g.add_argument("--config", type=Path, help="TOML config file (default: ~/.config/claude-code-voice-assistant/config.toml)")
+    g.add_argument("--no-config", action="store_true", help="ignore the config file")
+
+
+def _csv(s: str) -> list[str]:
+    return [x.strip() for x in s.split(",") if x.strip()]
+
+
+def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.ArgumentParser]]:
+    p = argparse.ArgumentParser(prog="claude-talk", description=ABOUT,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--version", action="version", version=f"claude-talk {__version__}")
+    sub = p.add_subparsers(dest="command", metavar="{talk,models,devices,doctor,install-command,bench}")
+    subs: dict[str, argparse.ArgumentParser] = {}
+
+    t = sub.add_parser("talk", help="start a spoken session (default)", description=ABOUT,
+                       formatter_class=argparse.RawDescriptionHelpFormatter)
+    _talk_args(t)
+    subs["talk"] = t
+
+    m = sub.add_parser("models", help="list or pre-fetch speech models")
+    m.add_argument("action", nargs="?", choices=("list", "fetch"), default="list")
+    m.add_argument("ids", nargs="*", help="model ids to fetch (default: the configured VAD, STT and TTS)")
+    m.add_argument("--all", action="store_true", help="fetch every known model")
+    m.add_argument("--model-dir", help="model cache directory")
+    subs["models"] = m
+
+    subs["devices"] = sub.add_parser("devices", help="list audio input/output devices")
+
+    d = sub.add_parser("doctor", help="check the environment (audio, models, AEC, Claude auth)")
+    d.add_argument("--model-dir", help="model cache directory")
+    subs["doctor"] = d
+
+    ic = sub.add_parser("install-command", help="install the /talk slash command for Claude Code")
+    grp = ic.add_mutually_exclusive_group()
+    grp.add_argument("--user", action="store_true", help="install to ~/.claude/commands/talk.md (default)")
+    grp.add_argument("--project", action="store_true", help="install to ./.claude/commands/talk.md")
+    ic.add_argument("--force", action="store_true", help="overwrite an existing different file")
+    ic.add_argument("--dest", type=Path, help=argparse.SUPPRESS)
+    subs["install-command"] = ic
+
+    b = sub.add_parser("bench", help="benchmark local STT/TTS models on this machine (accuracy and latency)")
+    b.add_argument("--stt", dest="bench_stt", type=_csv, help="STT model ids (default: all; 'none' to skip)")
+    b.add_argument("--tts", dest="bench_tts", type=_csv, help="TTS model ids (default: all; 'none' to skip)")
+    b.add_argument("--threads", type=int, default=2, help="threads per model (default 2)")
+    b.add_argument("--repeats", type=int, default=3, help="decodes per utterance (default 3)")
+    b.add_argument("--json", dest="json_out", help="write full results as JSON")
+    b.add_argument("--model-dir", help="model cache directory")
+    subs["bench"] = b
+    return p, subs
+
+
+def normalize_argv(argv: list[str]) -> list[str]:
+    """Insert the default `talk` subcommand when none is given."""
+    if not argv:
+        return ["talk"]
+    if argv[0] in ("-h", "--help", "--version"):
+        return argv
+    if argv[0] in SUBCOMMANDS:
+        return argv
+    return ["talk", *argv]
+
+
+def parse(argv: list[str]) -> argparse.Namespace:
+    p, subs = build_parser()
+    argv = normalize_argv(argv)
+    if argv and argv[0] in ("-h", "--help"):
+        p.print_help()
+        print("\n" + "=" * 78 + "\nOptions for `claude-talk talk` (also accepted without the subcommand):\n")
+        subs["talk"].print_help()
+        raise SystemExit(0)
+    return p.parse_args(argv)
+
+
+TALK_KEYS = {
+    "cwd", "permission_mode", "model", "allowed_tools", "disallowed_tools", "resume", "continue_session", "brain",
+    "claude_cli", "speak_position", "provider", "model_dir", "stt_model", "tts_model", "vad_model", "tts_speed",
+    "tts_speaker", "num_threads", "vad_threshold", "endpoint_ms", "min_speech_ms", "barge_in_ms", "barge_in_grace_ms",
+    "silence_timeout_s", "end_phrases", "push_to_talk", "headphones", "aec_delay_ms", "aec_ref_offset_ms",
+    "input_device", "output_device", "tool_status", "first_clause_chars", "latency", "latency_log", "text", "wav", "out_wav", "fake", "quiet",
+}
+
+
+def config_from_args(ns: argparse.Namespace, env: dict[str, str] | None = None) -> Config:
+    cli = {k: getattr(ns, k) for k in TALK_KEYS if hasattr(ns, k)}
+    return load_config(cli, env=env, config_path=getattr(ns, "config", None),
+                       use_file=not getattr(ns, "no_config", False))
+
+
+# ---------------------------------------------------------------------------
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    ns = parse(argv)
+    try:
+        if ns.command == "talk":
+            return cmd_talk(config_from_args(ns))
+        if ns.command == "models":
+            return cmd_models(ns)
+        if ns.command == "devices":
+            return cmd_devices()
+        if ns.command == "doctor":
+            return cmd_doctor(ns)
+        if ns.command == "install-command":
+            return cmd_install_command(ns)
+        if ns.command == "bench":
+            from . import bench
+
+            bench.run(ns.bench_stt, ns.bench_tts, ns.threads, ns.model_dir, ns.json_out, ns.repeats)
+            return 0
+    except (ValueError, ModelError) as e:
+        print(f"claude-talk: error: {e}", file=sys.stderr)
+        return 2
+    return 0
+
+
+# ---------------------------------------------------------------------------
+def cmd_models(ns: argparse.Namespace) -> int:
+    mm = ModelManager(Path(ns.model_dir).expanduser() if ns.model_dir else None)
+    if ns.action == "list":
+        print(f"model dir: {mm.root}")
+        for spec, present in mm.list():
+            mark = "yes" if present else "no "
+            print(f"  [{mark}] {spec.id:22s} {spec.kind:3s} {spec.size / 1e6:7.1f} MB  {spec.description}")
+        return 0
+    if ns.all:
+        ids = list(REGISTRY)
+    elif ns.ids:
+        ids = ns.ids
+    else:
+        cfg = load_config({}, use_file=True)
+        ids = [cfg.vad_model, cfg.stt_model, cfg.tts_model]
+    for mid in ids:
+        p = mm.ensure(mid)
+        print(f"ok  {mid} -> {p}")
+    return 0
+
+
+def cmd_devices() -> int:
+    try:
+        import sounddevice as sd
+    except Exception as e:  # PortAudio missing
+        print(f"sounddevice/PortAudio unavailable: {e}")
+        return 1
+    print(sd.query_devices())
+    try:
+        print(f"\ndefault input: {sd.default.device[0]}  default output: {sd.default.device[1]}")
+    except Exception:
+        pass
+    return 0
+
+
+def _doctor_lines(model_dir: str | None) -> list[tuple[str, str, str]]:
+    out: list[tuple[str, str, str]] = []
+
+    def add(level: str, name: str, msg: str) -> None:
+        out.append((level, name, msg))
+
+    v = sys.version_info
+    add("ok" if v >= (3, 10) else "FAIL", "python", f"{v.major}.{v.minor}.{v.micro}")
+    try:
+        import sounddevice as sd
+
+        add("ok", "sounddevice", f"{sd.__version__}, {sd.get_portaudio_version()[1]}")
+        try:
+            sd.query_devices(kind="input")
+            add("ok", "input device", "default input available")
+        except Exception as e:
+            add("warn", "input device", f"none ({e}); use --text or --wav")
+        try:
+            sd.query_devices(kind="output")
+            add("ok", "output device", "default output available")
+        except Exception as e:
+            add("warn", "output device", f"none ({e}); use --out-wav")
+    except Exception as e:
+        add("FAIL", "sounddevice", f"PortAudio not usable: {e} (live mic/speakers need it; --text/--wav/--out-wav still work)")
+    try:
+        import sherpa_onnx
+
+        from .speech import resolve_provider
+
+        add("ok", "sherpa-onnx", f"{sherpa_onnx.__version__}, provider auto -> {resolve_provider('auto')}")
+    except Exception as e:
+        add("FAIL", "sherpa-onnx", str(e))
+    try:
+        cfg = load_config({}, use_file=True)
+    except Exception as e:
+        add("FAIL", "config", str(e))
+        cfg = Config()
+    mm = ModelManager(Path(model_dir).expanduser() if model_dir else (Path(cfg.model_dir) if cfg.model_dir else None))
+    for mid in (cfg.vad_model, cfg.stt_model, cfg.tts_model):
+        try:
+            present = mm.is_present(mid)
+            add("ok" if present else "warn", f"model {mid}",
+                "present" if present else "not downloaded yet (auto-downloads on first run, or `claude-talk models fetch`)")
+        except ModelError as e:
+            add("FAIL", f"model {mid}", str(e))
+    from .audio.aec import aec_backend_available
+
+    ok, msg = aec_backend_available()
+    add("ok" if ok else "warn", "echo cancellation", msg if ok else msg + "; barge-in then needs headphones")
+    try:
+        import claude_agent_sdk
+
+        add("ok", "claude-agent-sdk", getattr(claude_agent_sdk, "__version__", "installed"))
+    except Exception as e:
+        add("FAIL", "claude-agent-sdk", str(e))
+    cli = shutil.which(cfg.claude_cli)
+    if cli:
+        try:
+            ver = subprocess.run([cli, "--version"], capture_output=True, text=True, timeout=15).stdout.strip()
+        except Exception as e:
+            ver = f"version check failed: {e}"
+        add("ok", "claude CLI", ver or "found")
+    else:
+        add("warn", "claude CLI", "not on PATH (the SDK brain uses its bundled CLI; --brain cli needs it)")
+    has_token = bool(os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"))
+    creds = (Path.home() / ".claude" / ".credentials.json").exists()
+    if has_token:
+        add("ok", "claude auth", "CLAUDE_CODE_OAUTH_TOKEN is set (value not shown)")
+    elif creds:
+        add("ok", "claude auth", "Claude Code login credentials found")
+    else:
+        add("warn", "claude auth", "no token env var or stored login found (macOS keychain logins are not detected); "
+            "run `claude` and log in, or `claude setup-token`")
+    if os.environ.get("ANTHROPIC_API_KEY"):
+        add("warn", "ANTHROPIC_API_KEY", "set: claude-talk removes it for the Claude session so your subscription is used")
+    pm = cfg.permission_mode
+    add("ok" if pm in ("plan", "default") else "warn", "permission mode",
+        pm + ("" if pm in ("plan", "default") else ": Claude may change files/run commands from voice requests"))
+    return out
+
+
+def cmd_doctor(ns: argparse.Namespace) -> int:
+    lines = _doctor_lines(ns.model_dir)
+    for level, name, msg in lines:
+        print(f"[{level:4s}] {name}: {msg}")
+    fails = sum(1 for lv, _, _ in lines if lv == "FAIL")
+    print(f"\n{len(lines)} checks, {fails} failed, {sum(1 for lv, _, _ in lines if lv == 'warn')} warnings")
+    return 1 if fails else 0
+
+
+def command_source_text() -> str:
+    return resources.files("claude_code_voice_assistant").joinpath("data/talk.md").read_text(encoding="utf-8")
+
+
+def cmd_install_command(ns: argparse.Namespace) -> int:
+    if ns.dest is not None:
+        dest_dir = ns.dest
+    elif ns.project:
+        dest_dir = Path.cwd() / ".claude" / "commands"
+    else:
+        dest_dir = Path.home() / ".claude" / "commands"
+    dest = dest_dir / "talk.md"
+    text = command_source_text()
+    if dest.exists() and dest.read_text(encoding="utf-8") != text and not ns.force:
+        print(f"{dest} exists and differs; re-run with --force to overwrite", file=sys.stderr)
+        return 1
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(".md.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, dest)
+    print(f"installed /talk -> {dest}")
+    print("In Claude Code, type /talk to start a spoken session.")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+def build_session(cfg: Config) -> tuple[Any, Any]:
+    """Construct (session, text_reader) from config. Heavy imports happen here."""
+    from .audio.aec import ReferenceBuffer, make_echo_canceller
+    from .audio.io import FileAudioIO, NullAudioIO, SoundDeviceAudioIO
+    from .brain import BrainOptions, FakeBrain, make_brain
+    from .prompts import spoken_system_prompt
+    from .session import SessionOptions, VoiceSession
+    from .speech import EnergyVAD, FakeSTT, FakeTTS, build_engines
+    from .turn import TurnConfig
+
+    log = (lambda *_a, **_k: None) if cfg.quiet else (lambda m: print(f"[claude-talk] {m}", file=sys.stderr))
+    if cfg.fake:
+        brain = FakeBrain(delay_s=0.05)
+        vad, stt, tts = EnergyVAD(), FakeSTT(), FakeTTS(16000)
+    else:
+        bo = BrainOptions(cwd=cfg.cwd, permission_mode=cfg.permission_mode, model=cfg.model,
+                          allowed_tools=cfg.allowed_tools, disallowed_tools=cfg.disallowed_tools, resume=cfg.resume,
+                          continue_conversation=cfg.continue_session,
+                          system_prompt_append=spoken_system_prompt(cfg.speak_position), claude_cli=cfg.claude_cli)
+        brain = make_brain(cfg.brain, bo)
+        if cfg.permission_mode in ("acceptEdits", "bypassPermissions", "dontAsk", "auto"):
+            log(f"WARNING: permission mode {cfg.permission_mode}: Claude can change files"
+                + (" and run commands" if cfg.permission_mode != "acceptEdits" else "")
+                + " from voice requests without asking.")
+        vad, stt, tts = build_engines(cfg, log=log)
+
+    headless = cfg.text or cfg.wav is not None
+    out_wav = cfg.out_wav
+    if headless and out_wav is None:
+        out_wav = str(Path(tempfile.mkdtemp(prefix="claude-talk-")) / "reply.wav")
+    reference = ReferenceBuffer(cfg.aec_ref_offset_ms)
+    aec = None
+    if cfg.text:
+        audio = NullAudioIO(tts.sample_rate, out_wav, reference)
+    elif cfg.wav:
+        audio = FileAudioIO(cfg.wav, tts.sample_rate, out_wav, reference)
+    else:
+        if out_wav:
+            audio = NullAudioIO(tts.sample_rate, out_wav, reference)
+        else:
+            audio = SoundDeviceAudioIO(tts.sample_rate, reference, cfg.input_device, cfg.output_device)
+        aec = make_echo_canceller(not cfg.headphones, cfg.aec_delay_ms or 0, warn=log)
+    if headless:
+        log(f"spoken audio -> {out_wav}")
+    tc = TurnConfig(min_speech_ms=cfg.min_speech_ms, endpoint_ms=cfg.endpoint_ms, barge_in_ms=cfg.barge_in_ms,
+                    barge_in_grace_ms=cfg.barge_in_grace_ms, silence_timeout_s=cfg.silence_timeout_s,
+                    end_phrases=tuple(cfg.end_phrases), hands_free=not cfg.push_to_talk)
+    lat_log = Path(cfg.latency_log) if cfg.latency_log else (cache_dir() / "latency.jsonl" if cfg.latency else None)
+    so = SessionOptions(turn=tc, speak_position=cfg.speak_position, tool_status=cfg.tool_status,
+                        tool_status_interval_s=cfg.tool_status_interval_s,
+                        max_backup_sentences=cfg.max_backup_sentences, max_sentence_chars=cfg.max_sentence_chars,
+                        first_clause_chars=cfg.first_clause_chars,
+                        show_latency=cfg.latency, latency_log=lat_log, exit_after_reply=cfg.wav is not None,
+                        quiet=cfg.quiet)
+    session = VoiceSession(brain, audio, vad, stt, tts, so, aec=aec, reference=reference)
+    if cfg.aec_delay_ms is not None and aec is not None:
+        aec.set_delay_ms(cfg.aec_delay_ms)
+
+    reader = None
+    if cfg.text:
+        def reader() -> str | None:
+            try:
+                sys.stdout.write("\nYou> ")
+                sys.stdout.flush()
+                line = sys.stdin.readline()
+            except (EOFError, KeyboardInterrupt):
+                return None
+            return line if line else None
+    return session, reader
+
+
+def _start_ptt_thread(session: Any, loop: asyncio.AbstractEventLoop) -> None:
+    import threading
+
+    def run() -> None:
+        pressed = False
+        print("[claude-talk] push-to-talk: press Enter to start talking, Enter again to send.", file=sys.stderr)
+        for _line in sys.stdin:
+            pressed = not pressed
+            p = pressed
+            loop.call_soon_threadsafe(lambda p=p: session._handle(session.sm.on_ptt(p, session.clock())))
+            print("[recording]" if p else "[sent]", file=sys.stderr)
+
+    threading.Thread(target=run, daemon=True, name="ccva-ptt").start()
+
+
+def cmd_talk(cfg: Config) -> int:
+    session, reader = build_session(cfg)
+
+    async def runner():
+        loop = asyncio.get_running_loop()
+        installed = False
+        if sys.platform != "win32":
+            try:
+                loop.add_signal_handler(signal.SIGINT, lambda: session.request_stop("ctrl_c"))
+                installed = True
+            except (NotImplementedError, RuntimeError):
+                pass
+        if cfg.push_to_talk and not cfg.text and not cfg.wav:
+            _start_ptt_thread(session, loop)
+        try:
+            return await session.run(reader)
+        finally:
+            if installed:
+                loop.remove_signal_handler(signal.SIGINT)
+
+    try:
+        result = asyncio.run(runner())
+    except KeyboardInterrupt:
+        result = session.result
+        result.session_id = result.session_id or session.brain.session_id
+        result.reason = result.reason or "ctrl_c"
+    print_end_summary(result, cfg)
+    return 0
+
+
+def print_end_summary(result: Any, cfg: Config) -> None:
+    print(f"\n[claude-talk] session ended ({result.reason or 'done'}).")
+    if result.latency:
+        lt = result.latency
+        print(f"[claude-talk] end-of-speech to first audio: median {lt['median_ms']:.0f} ms "
+              f"(min {lt['min_ms']:.0f}, max {lt['max_ms']:.0f}, {int(lt['turns'])} turns)")
+    sid = result.session_id
+    if sid and not cfg.fake:
+        print(f"Claude Code session id: {sid}")
+        cd = f"cd {_shell_quote(cfg.cwd)} && " if cfg.cwd else ""
+        print(f"Continue in the terminal:  {cd}claude --resume {sid}")
+    elif sid:
+        print(f"(fake session id: {sid})")
+
+
+def _shell_quote(s: str) -> str:
+    import shlex
+
+    return shlex.quote(s) if os.name != "nt" else f'"{s}"'
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

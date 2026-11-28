@@ -1,0 +1,103 @@
+# claude-talk
+
+**Talk to Claude Code out loud, and hear it answer.** A hands-free, two-way spoken assistant for people on a Claude Code **subscription** (no API key). You speak, Claude Code works in your repo, a short spoken summary plays back, and you can interrupt it mid-sentence.
+
+> **Not** Claude Code's built-in `/voice` dictation. Dictation turns speech into typed input. `claude-talk` is a full conversation: speech in, speech out, barge-in included. Run it as `claude-talk` in a terminal or `/talk` inside Claude Code.
+
+<!-- ![claude-talk demo](docs/demo.gif) -->
+_Demo recording coming soon._
+
+- **Local speech stack** ([sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx), CPU is enough): Silero VAD, Moonshine STT, Piper TTS.
+- **Your subscription as the brain**: one persistent Claude Agent SDK session, streamed replies. When you finish it prints `claude --resume <id>` so you can keep going in the terminal.
+- **Barge-in on laptop speakers**: WebRTC echo cancellation, so it does not hear itself.
+- **Speaks only what is worth hearing**: Claude ends each reply with a `<spoken>` summary. Only that is read aloud, never code or file paths. The full answer stays on screen.
+
+## Quickstart
+
+```bash
+# Linux: sudo apt install libportaudio2      macOS: PortAudio ships with the sounddevice wheel
+pipx install claude-code-voice-assistant     # or: uv tool install claude-code-voice-assistant
+claude-talk doctor                           # audio devices, models, echo cancellation, Claude login
+claude-talk models fetch                     # optional: pre-download defaults (~135 MB)
+claude-talk --cwd ~/my/project               # start talking
+```
+
+You need a working Claude Code login (run `claude` once and log in), or `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token` on headless machines. (On macOS, `doctor` cannot see keychain logins and may warn even when you are logged in. macOS is supported by the dependencies but less tested than Linux.) `ANTHROPIC_API_KEY` is removed from the Claude session so you are never billed per token by accident.
+
+Say **"goodbye"**, **"end talk"** or **"stop talking"** to finish, or press Ctrl-C.
+
+```bash
+claude-talk --headphones                 # skip echo cancellation
+claude-talk --resume <session-id>        # talk inside an existing Claude Code session
+claude-talk --continue                   # continue the most recent session in --cwd
+claude-talk install-command [--project]  # installs the /talk slash command
+```
+
+## How it works
+
+```mermaid
+flowchart LR
+    Mic[Mic] --> AEC[WebRTC AEC]
+    AEC --> VAD[Silero VAD<br/>350 ms endpoint]
+    VAD --> STT[Moonshine STT]
+    STT --> SDK[Claude Agent SDK<br/>persistent session]
+    SDK -->|streamed text| Split[spoken summary<br/>sentence splitter]
+    Split --> TTS[Piper TTS]
+    TTS --> Spk[Speaker]
+    Spk -. echo reference .-> AEC
+    VAD -. barge-in: speech during playback .-> TTS
+```
+
+Playback is fed back to the echo canceller as a reference. If you speak for about 300 ms while Claude is talking (after a 1 s grace period at the start of each reply), playback stops and your new utterance is taken.
+
+## Latency (measured, not promised)
+
+End of speech to first audio, final defaults, 10 turns (4 cold + 6 warm) on an 8 vCPU x86_64 box, CPU only. Input wavs were fed in real time, and the 350 ms endpoint wait is included.
+
+| | median | p90 |
+|---|---|---|
+| **End of speech to first audio** | **1614 ms** | **1799 ms** |
+| Our overhead (endpoint + STT + TTS + output) | 664 ms | 732 ms |
+| Claude (request to first complete spoken sentence) | 966 ms | 1121 ms |
+
+**The 1.0 to 1.5 s target is missed.** Claude's response time dominates. About 350 ms of our share is the deliberate endpoint wait. Full method, per-model STT/TTS numbers and every tuning experiment: [docs/BENCHMARKS.md](docs/BENCHMARKS.md). Reproduce with `claude-talk bench` and `scripts/e2e_wav.py`.
+
+## Defaults
+
+| part | default | alternatives |
+|---|---|---|
+| VAD | Silero VAD, 350 ms endpoint | `ten-vad` |
+| STT | `moonshine-base-en` (~111 MB) | `moonshine-tiny-en`, `whisper-*`, `streaming-zipformer` (opt-in) |
+| TTS | `piper-lessac-medium` (~21 MB) | `piper-amy-low`, `kokoro-en` (too slow on CPU) |
+| Echo cancel | WebRTC AEC3 (livekit) | `--headphones` to skip |
+| Barge-in | ~300 ms of speech, 1 s grace | `--barge-in-ms`, `--barge-in-grace-ms` |
+
+Models download on first run into `~/.cache/claude-code-voice-assistant/models` (about 135 MB for the defaults).
+
+## Configuration and safety
+
+**Permission mode defaults to `plan`, which is read-only.** Claude can read and explain, but not change anything.
+
+> ⚠️ `acceptEdits` lets Claude **edit files** from voice requests without asking. `bypassPermissions` lets it edit files **and run any command** without asking. Speech recognition can mishear you. Only use these with version control, ideally in a throwaway checkout.
+
+Precedence: CLI flags > `CCVA_*` env vars > `~/.config/claude-code-voice-assistant/config.toml` > defaults. Every variable is documented in [`.env.example`](.env.example). `claude-talk --help` lists all flags.
+
+Test and headless modes: `--text` (type instead of speak), `--wav question.wav --latency` (wav as mic), `--out-wav reply.wav`, `--fake` (no models, no Claude).
+
+## Development
+
+```bash
+pip install -e ".[dev]"
+ruff check . && pytest            # fakes only: no models, no network, no audio hardware
+pytest --run-models --run-live    # opt-in real model / real Claude tests
+```
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/DECISIONS.md](docs/DECISIONS.md).
+
+## Credits
+
+- [leomerida15/claude-live-voice](https://github.com/leomerida15/claude-live-voice): the hands-free Claude Code voice loop idea.
+- [mbailey/voicemode](https://github.com/mbailey/voicemode): cross-platform install patterns.
+- [kouhxp/cheap-im](https://github.com/kouhxp/cheap-im) and RoomKit: echo cancellation and barge-in approaches.
+
+MIT licensed.
