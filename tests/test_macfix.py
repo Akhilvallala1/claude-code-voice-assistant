@@ -233,7 +233,8 @@ def _z(secs: float) -> np.ndarray:
 
 
 async def test_filler_during_tts_pauses_then_resumes_and_does_not_send(tmp_path):
-    long = " ".join(f"Sentence {i} has exactly ten words in it for timing." for i in range(4))
+    # 3 sentences (the tag cap) of 14 words each = 42 words of fake audio
+    long = " ".join(f"Sentence {i} has exactly fourteen words in it for timing the fake voice reply." for i in range(3))
     brain = FakeBrain([FakeReply(["<spoken>", long, "</spoken>"])], delay_s=0.01)
     wav = tmp_path / "mic.wav"
     write_wav(wav, np.concatenate([_z(0.3), _speech(0.6), _z(1.4), _speech(0.6), _z(1.0)]), SR)
@@ -245,10 +246,10 @@ async def test_filler_during_tts_pauses_then_resumes_and_does_not_send(tmp_path)
     assert brain.sent == ["first question"] and brain.interrupts == 0
     assert "barge_check" in kinds and "resume" in kinds and "interrupt" not in kinds
     assert res.rejected == [("okay.", "filler")]
-    assert len(tts.spoken) == 4  # the whole answer, once
+    assert len(tts.spoken) == 3  # the whole answer, once
     assert "[interrupted]" not in out.getvalue()
     played = audio.playback.samples_played
-    assert played >= 0.95 * 40 * 0.04 * 16000
+    assert played >= 0.95 * 42 * 0.04 * 16000
 
 
 async def test_filler_during_tool_use_does_not_interrupt_tool(tmp_path):

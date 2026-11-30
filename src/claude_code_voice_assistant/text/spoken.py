@@ -169,7 +169,7 @@ def strip_for_speech(text: str) -> str:
     return t
 
 
-def backup_speech(text: str, max_sentences: int = 3) -> str:
+def backup_speech(text: str, max_sentences: int = 2) -> str:
     """Speakable summary of a reply that had no ``<spoken>`` tag."""
     from .splitter import SentenceSplitter
 
@@ -190,3 +190,24 @@ def clean_spoken(text: str) -> str:
     t = re.sub(r"[*#`|]+", " ", t)
     t = re.sub(r"\s+([.,!?;:])", r"\1", t)
     return re.sub(r"\s{2,}", " ", t).strip()
+
+
+_LIST_LINE_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+", re.M)
+
+
+def speakable_tag(text: str, max_chars: int = 600) -> str:
+    """Content of a ``<spoken>`` tag made safe for TTS.
+
+    The tag should already be 1-3 plain sentences; if Claude put markdown in it anyway, code
+    fences, inline code, tables, headings, list markers, URLs and paths are removed (never read
+    aloud), and an overlong tag is cut at a sentence boundary near ``max_chars``. The caller
+    additionally caps the number of sentences.
+    """
+    t = strip_for_speech(text) if (_FENCE_RE.search(text) or _TABLE_ROW_RE.search(text)
+                                   or _HEADER_RE.search(text) or _LIST_LINE_RE.search(text)
+                                   or "\n" in text.strip()) else text
+    t = clean_spoken(t)
+    if len(t) > max_chars:
+        cut = max(t.rfind(". ", 0, max_chars), t.rfind("! ", 0, max_chars), t.rfind("? ", 0, max_chars))
+        t = t[: cut + 1] if cut > 0 else t[:max_chars].rsplit(" ", 1)[0] + "."
+    return t.strip()

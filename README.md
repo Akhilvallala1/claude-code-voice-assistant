@@ -29,7 +29,8 @@ You need a working Claude Code login (run `claude` once and log in), or `CLAUDE_
 Say **"goodbye"**, **"end talk"** or **"stop talking"** to finish, or press Ctrl-C.
 
 ```bash
-claude-talk --headphones                 # skip echo cancellation
+claude-talk --headphones                 # skip echo cancellation (re-enabled with a warning on built-in speakers)
+claude-talk --headphones --force-headphones  # keep AEC off even on built-in speakers
 claude-talk --resume <session-id>        # talk inside an existing Claude Code session
 claude-talk --continue                   # continue the most recent session in --cwd
 claude-talk install-command [--project]  # installs the /talk slash command
@@ -55,6 +56,8 @@ flowchart LR
 ```
 
 Playback is fed back to the echo canceller as a reference. Barge-in is two-phase: if you speak for about 300 ms while Claude is talking or working (500 ms with `--headphones`, after a 1 s grace at the start of each reply), playback **pauses** and your words are transcribed. Only a real request (2+ words, not a filler like "okay", "and?", "so?") stops playback and interrupts Claude. Fillers and noise are ignored and the reply resumes where it paused. The same transcript gate applies to every turn.
+
+Echo guard: whatever Claude says aloud is remembered for 30 s. If the microphone picks it up anyway (laptop speakers, AEC off), the transcript is recognized as Claude's own words and ignored (`[ignored: '...' (echo)]`). Only the short `<spoken>` summary is ever read aloud; tables, code and the long on-screen answer are not.
 
 The mic is opened at the device's native rate (often 48 or 44.1 kHz), downmixed to mono and resampled to 16 kHz with an anti-alias filter. Each utterance keeps 400 ms of audio from before speech was detected, and quiet utterances get up to 12 dB of gain before STT. Tool use is shown on screen as `[tool: Bash]`; spoken tool announcements are off unless you pass `--tool-status`. Claude speaks only the last `<spoken>` summary of each turn, once.
 

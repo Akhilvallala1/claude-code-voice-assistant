@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.2 (unreleased)
+
+- Self-echo guard in every mode, including `--headphones` / AEC off: transcripts that fuzzy-match what Claude spoke in the last 30 s (plus a 1.5 s tail after playback) are ignored as `(echo)`, are never sent to Claude and never interrupt it; a paused reply resumes. End phrases are never treated as echo. Barge-in candidates that go silent as soon as playback pauses are also treated as echo (the speaker stopped, a real user keeps talking). Fillers keep their filler reason. Stdlib only (difflib + fuzzy token matching). Fixes a feedback loop on a MacBook with `--headphones` on the built-in speakers ("Fail as your privacy." was Claude's own summary).
+- `--headphones` on built-in speakers ("MacBook Pro Speakers", "Built-in Output", ...) now warns and turns AEC back on. `--force-headphones` keeps it off (with a shorter warning). `doctor` warns about built-in speakers too.
+- Only a short summary is spoken: the `<spoken>` tag is now mandatory in the prompt and must be 1 to 3 plain sentences. Tag content is sanitized (tables, code, headings, lists removed) and capped at 3 sentences. Backup speech (no tag) is capped at 2 sentences (was 3).
+- New `scripts/sim_echo.py`: speaker-to-mic loopback sim on the real VAD/STT/TTS.
+
 ## 0.1.1 (unreleased)
 
 - `requires-python` is now `>=3.10,<3.15`. sherpa-onnx 1.x has no wheels for Python 3.15, so pipx/uv on a too-new default Python fell back to a source build that failed with `cmake` not found.

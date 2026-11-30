@@ -22,8 +22,9 @@ from .latency import LatencyTracker
 from .speech.stt import STT
 from .speech.tts import TTS
 from .speech.vad import VAD
+from .text.echo import SpokenEchoGuard
 from .text.splitter import SentenceSplitter
-from .text.spoken import SpokenTagParser, backup_speech, clean_spoken
+from .text.spoken import SpokenTagParser, backup_speech, clean_spoken, speakable_tag
 from .text.tool_status import ToolStatusAnnouncer
 from .turn import (
     Action,
@@ -39,6 +40,8 @@ from .turn import (
     UtteranceDiscarded,
     UtteranceEnded,
     UtteranceStarted,
+    gate_transcript,
+    is_end_phrase,
 )
 
 
@@ -69,7 +72,17 @@ class SessionOptions:
     speak_position: str = "end"
     tool_status: bool = False  # speak "Running a command." etc. (opt-in: --tool-status)
     tool_status_interval_s: float = 4.0
-    max_backup_sentences: int = 3
+    max_backup_sentences: int = 2
+    max_spoken_sentences: int = 3  # hard cap on sentences spoken from one <spoken> tag
+    echo_guard: bool = True  # reject transcripts that match Claude's own recent speech
+    echo_window_s: float = 30.0
+    echo_tail_s: float = 1.5
+    echo_threshold: float = 0.65
+    # barge-in candidate that stops being speech as soon as playback pauses is the speaker itself:
+    # echo if it has less than this much speech after the pause (+ echo delay) and a weak text match
+    echo_post_pause_s: float = 0.4
+    echo_post_pause_min_speech_ms: float = 100.0
+    echo_weak_threshold: float = 0.4
     max_sentence_chars: int = 220
     show_latency: bool = False
     latency_log: Path | None = None
@@ -126,6 +139,9 @@ class VoiceSession:
         self._reply_audio = False
         self._barge_end_t: float | None = None  # speech end of an accepted tentative barge-in
         self._turn_spoken: list[str] = []  # normalized sentences enqueued in the current reply
+        self._pause_t: float | None = None
+        self._post_pause_speech_ms = 0.0
+        self.echo = SpokenEchoGuard(self.opts.echo_window_s, self.opts.echo_tail_s, self.opts.echo_threshold, clock)
 
     def _event(self, kind: str, detail: str = "") -> None:
         self.result.events.append((self.clock(), kind, detail))
@@ -244,6 +260,9 @@ class VoiceSession:
         clean = self.aec.process(frame, ref)
         speech = self.vad.is_speech(clean) if self.vad is not None else False
         self._ring.append((now, clean))
+        if (speech and self._pause_t is not None and self.sm.state is State.BARGE_CHECK
+                and now >= self._pause_t + self.opts.echo_post_pause_s):
+            self._post_pause_speech_ms += self.opts.turn.frame_ms
         if self._capture is not None and self.sm.capturing:
             # (after the endpoint, while an interrupted reply drains, later audio is not this utterance)
             self._capture.append(clean)
@@ -317,6 +336,10 @@ class VoiceSession:
                 self._start_reply(a.text)
             elif isinstance(a, PausePlayback):
                 self._event("barge_check")
+                # acoustic echo check only makes sense if Claude was actually audible when we paused
+                playing = self.audio is not None and self.audio.playback.is_playing
+                self._pause_t = self.clock() if playing else None
+                self._post_pause_speech_ms = 0.0
                 if self.audio is not None:
                     self.audio.playback.pause()
             elif isinstance(a, ResumePlayback):
@@ -367,7 +390,30 @@ class VoiceSession:
                 self._carry = (self._carry + " " + text.strip()).strip()
             return
         self.latency.mark("stt_done")
-        acts = self.sm.on_transcript(text, self.clock())
+        now = self.clock()
+        reject = None
+        in_check = self.sm.state is State.BARGE_CHECK
+        gate = gate_transcript(text, self.opts.turn.end_phrases, self.opts.turn.min_words, barge=in_check)
+        # fillers/noise keep their gate reason; the echo guard decides only for would-be turns
+        if (self.opts.echo_guard and gate is None and text.strip()
+                and not is_end_phrase(text, self.opts.turn.end_phrases)):
+            if self._pause_t is not None or self.sm.state is State.SPEAKING or (
+                    self.audio is not None and self.audio.playback.is_playing):
+                self.echo.note_playback(now)  # heard while Claude was (paused mid-)speaking
+            m = self.echo.check(text, now)
+            barge = self.sm.state is State.BARGE_CHECK and self._pause_t is not None
+            # the "speaker went quiet with the pause" signal: own voice stops when playback pauses
+            stopped = barge and self._post_pause_speech_ms < self.opts.echo_post_pause_min_speech_ms
+            # AEC off: the speaker is heard raw and mid-playback STT fragments are too garbled for
+            # text matching ("D. fire wolfer" for "privacy firewall"), so the acoustic signal alone decides
+            weak = 0.0 if isinstance(self.aec, NullEchoCanceller) else self.opts.echo_weak_threshold
+            if m.is_echo or (stopped and m.score >= weak):
+                reject = "echo"
+                self._event("echo", f"{text.strip()!r} score={m.score:.2f}"
+                            + (f" post_pause_speech={self._post_pause_speech_ms:.0f}ms" if barge else ""))
+        if self.sm.state is State.BARGE_CHECK:
+            self._pause_t = None
+        acts = self.sm.on_transcript(text, now, reject=reject)
         t = text.strip()
         rej = next((a for a in acts if isinstance(a, UtteranceDiscarded)), None)
         if rej is not None:
@@ -459,6 +505,7 @@ class VoiceSession:
             self._turn_spoken.append(key)
             self.latency.mark("first_sentence_ready")
         self.result.spoken.append(t)
+        self.echo.record(t, self.clock())
         self._event("spoken", t)
         if self.latency.current is not None:
             self.latency.current.info.setdefault("spoken", []).append(t)
@@ -532,8 +579,11 @@ class VoiceSession:
             tags = [t for t in parser.tag_texts if clean_spoken(t)]
             spoken_any = False
             if tags:
+                # defensive: never speak tables/code/markdown from the tag, never a monologue
+                tag = speakable_tag(tags[-1])
                 sp = SentenceSplitter(self.opts.max_sentence_chars, first_clause_chars=self.opts.first_clause_chars)
-                for s in sp.feed(tags[-1]) + sp.flush():
+                sents = (sp.feed(tag) + sp.flush()) if tag else []
+                for s in sents[: max(1, self.opts.max_spoken_sentences)]:
                     spoken_any |= self._enqueue_speech(s, gen)
             if not spoken_any and not parser.found and not self._turn_spoken:
                 if done is not None and done.is_error:
@@ -547,7 +597,10 @@ class VoiceSession:
         # wait for queued speech to be synthesized and played out
         while gen == self._gen and (not self._tts_q.empty() or self._tts_busy or
                                     (self.audio is not None and self.audio.playback.is_playing)):
+            self.echo.note_playback(self.clock())  # echo tail counts from the end of playback
             await asyncio.sleep(0.01)
+        if self._turn_spoken:
+            self.echo.note_playback(self.clock())
         if gen != self._gen:
             # barge-in during playout (brain already finished): still log this turn's latency
             if turn is not None:

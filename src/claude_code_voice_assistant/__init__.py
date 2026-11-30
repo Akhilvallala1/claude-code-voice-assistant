@@ -5,4 +5,4 @@ conversation (local STT/TTS/VAD via sherpa-onnx, Claude Agent SDK brain,
 barge-in with acoustic echo cancellation).
 """
 
-__version__ = "0.1.0"
+__version__ = "0.1.2"

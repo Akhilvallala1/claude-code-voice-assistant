@@ -372,10 +372,10 @@ class TurnStateMachine:
         self._go(State.BARGE_CHECK, now)
         return [PausePlayback(), UtteranceStarted(start)]
 
-    def _barge_transcript(self, text: str, now: float) -> list[Action]:
+    def _barge_transcript(self, text: str, now: float, reject: str | None = None) -> list[Action]:
         """Phase 2: the candidate's transcript decides between interrupting and resuming."""
         t = text.strip()
-        reason = gate_transcript(t, self.cfg.end_phrases, self.cfg.min_words, barge=True)
+        reason = reject or gate_transcript(t, self.cfg.end_phrases, self.cfg.min_words, barge=True)
         self._utt_start_t = None
         self._barge_ended = False
         self._reset_runs()
@@ -404,11 +404,14 @@ class TurnStateMachine:
         self._go(State.THINKING, now)
         return self.on_transcript(text, now, gate=False)
 
-    def on_transcript(self, text: str, now: float, gate: bool = True) -> list[Action]:
-        """Result of STT for the utterance released by UtteranceEnded."""
+    def on_transcript(self, text: str, now: float, gate: bool = True, reject: str | None = None) -> list[Action]:
+        """Result of STT for the utterance released by UtteranceEnded.
+
+        ``reject``: the runtime already decided this transcript is not a turn (e.g. "echo" of
+        Claude's own speech); it takes the same path as a filler-gate rejection."""
         self._last_activity_t = now
         if self.state is State.BARGE_CHECK:
-            return self._barge_transcript(text, now)
+            return self._barge_transcript(text, now, reject)
         if self.state is not State.THINKING:
             return []
         self._awaiting_transcript = False
@@ -417,7 +420,7 @@ class TurnStateMachine:
             self._go(State.LISTENING, now)
             self._reset_runs()
             return [UtteranceDiscarded("empty")]
-        reason = gate_transcript(t, self.cfg.end_phrases, self.cfg.min_words) if gate else None
+        reason = reject or (gate_transcript(t, self.cfg.end_phrases, self.cfg.min_words) if gate else None)
         if reason is not None:
             self._go(State.LISTENING, now)
             self._reset_runs()

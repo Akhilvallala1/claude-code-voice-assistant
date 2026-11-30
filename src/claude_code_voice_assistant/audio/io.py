@@ -10,6 +10,7 @@ echo canceller sees exactly what was played.
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 from collections import deque
@@ -369,3 +370,61 @@ def list_devices() -> str:
     import sounddevice as sd
 
     return str(sd.query_devices())
+
+
+# ---------------------------------------------------------------------------
+# Built-in speaker detection (for --headphones on a laptop without headphones)
+
+_BUILTIN_SPEAKER_RE = re.compile(
+    r"\b(?:macbook(?:\s+(?:pro|air))?|imac|mac\s*mini|mac\s*studio|mac\s*pro)\s+speakers?\b"
+    r"|\bbuilt[\s-]*in\s+(?:output|speakers?|audio\s+output)\b"
+    r"|\binternal\s+speakers?\b",
+    re.I,
+)
+_NOT_SPEAKER_RE = re.compile(r"airpods|headphone|headset|earbud|earphone|bluetooth|usb|hdmi|displayport|beats",
+                             re.I)
+
+
+def is_builtin_speaker(name: str | None, transport: str | None = None) -> bool:
+    """True if an output device looks like the computer's own loudspeakers.
+
+    ``transport`` is an optional transport type (CoreAudio "built-in"); a name that clearly
+    names headphones/headsets/USB/HDMI is never treated as speakers.
+    """
+    n = (name or "").strip()
+    if n and _NOT_SPEAKER_RE.search(n):
+        return False
+    if transport and re.sub(r"[\s_-]", "", transport.lower()) in ("builtin", "bltn"):
+        return not n or "speaker" in n.lower() or "output" in n.lower()
+    return bool(n and _BUILTIN_SPEAKER_RE.search(n))
+
+
+def output_device_name(device: str | int | None = None) -> str | None:
+    """Name of the selected (or default) output device, or None if it cannot be queried."""
+    try:
+        import sounddevice as sd
+
+        info = sd.query_devices(_dev(device), "output")
+        name = info.get("name") if isinstance(info, dict) else getattr(info, "name", None)
+        return str(name) if name else None
+    except Exception:
+        return None
+
+
+def headphones_aec_decision(headphones: bool, force_headphones: bool, output_name: str | None,
+                            warn=print) -> bool:
+    """Whether to run AEC. ``--headphones`` turns it off, unless the output looks like the built-in
+    speakers (then the mic hears Claude): AEC is turned back on with a warning, unless
+    ``--force-headphones``. An unknown device name never produces a warning."""
+    if not headphones:
+        return True
+    if not output_name or not is_builtin_speaker(output_name):
+        return False
+    if force_headphones:
+        warn(f"warning: --force-headphones: AEC stays off although the output is '{output_name}' "
+             "(laptop speakers); the mic may hear Claude.")
+        return False
+    warn(f"warning: --headphones disabled echo cancellation, but the output '{output_name}' looks like the "
+         "laptop speakers, so the microphone may hear Claude. Turning AEC back on "
+         "(use --force-headphones to keep it off).")
+    return True

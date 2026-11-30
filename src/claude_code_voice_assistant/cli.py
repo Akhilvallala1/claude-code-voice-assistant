@@ -80,7 +80,10 @@ def _talk_args(p: argparse.ArgumentParser) -> None:
 
     g = p.add_argument_group("audio")
     g.add_argument("--headphones", "--no-aec", dest="headphones", **T(),
-                   help="skip echo cancellation (use with headphones)")
+                   help="skip echo cancellation (use with headphones); if the output looks like the laptop's "
+                   "built-in speakers, AEC is turned back on with a warning")
+    g.add_argument("--force-headphones", **T(),
+                   help="with --headphones: keep AEC off even if the output looks like built-in speakers")
     g.add_argument("--aec-delay-ms", type=int, help="playback->mic delay hint for AEC (default: measured device latency)")
     g.add_argument("--aec-ref-offset-ms", type=float, help="extra delay applied to the AEC reference signal (default 0)")
     g.add_argument("--input-device", help="input device index or name (see `claude-talk devices`)")
@@ -178,7 +181,7 @@ TALK_KEYS = {
     "cwd", "permission_mode", "model", "allowed_tools", "disallowed_tools", "resume", "continue_session", "brain",
     "claude_cli", "speak_position", "provider", "model_dir", "stt_model", "tts_model", "vad_model", "tts_speed",
     "tts_speaker", "num_threads", "vad_threshold", "endpoint_ms", "min_speech_ms", "barge_in_ms", "barge_in_grace_ms",
-    "silence_timeout_s", "end_phrases", "push_to_talk", "headphones", "aec_delay_ms", "aec_ref_offset_ms",
+    "silence_timeout_s", "end_phrases", "push_to_talk", "headphones", "force_headphones", "aec_delay_ms", "aec_ref_offset_ms",
     "input_device", "output_device", "tool_status", "first_clause_chars", "latency", "latency_log", "text", "wav", "out_wav", "fake", "quiet",
 }
 
@@ -279,8 +282,15 @@ def _doctor_lines(model_dir: str | None) -> list[tuple[str, str, str]]:
         except Exception as e:
             add("warn", "input device", f"none ({e}); use --text or --wav")
         try:
-            sd.query_devices(kind="output")
-            add("ok", "output device", "default output available")
+            info = sd.query_devices(kind="output")
+            from .audio.io import is_builtin_speaker
+
+            oname = str(info.get("name", "")) if isinstance(info, dict) else ""
+            if oname and is_builtin_speaker(oname):
+                add("warn", "output device", f"'{oname}' looks like built-in speakers: the mic will hear Claude; "
+                    "keep AEC on (--headphones re-enables it here unless --force-headphones), or use headphones")
+            else:
+                add("ok", "output device", f"default output available{': ' + oname if oname else ''}")
         except Exception as e:
             add("warn", "output device", f"none ({e}); use --out-wav")
     except Exception as e:
@@ -377,10 +387,19 @@ def cmd_install_command(ns: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
+def live_aec_enabled(cfg: Config, output_name: str | None) -> bool:
+    """AEC on/off for a live session: --headphones disables it unless the output looks like the
+    built-in speakers (warning on stderr; --force-headphones keeps it off)."""
+    from .audio.io import headphones_aec_decision
+
+    return headphones_aec_decision(bool(cfg.headphones), bool(cfg.force_headphones), output_name,
+                                   warn=lambda m: print(f"[claude-talk] {m}", file=sys.stderr))
+
+
 def build_session(cfg: Config) -> tuple[Any, Any]:
     """Construct (session, text_reader) from config. Heavy imports happen here."""
     from .audio.aec import ReferenceBuffer, make_echo_canceller
-    from .audio.io import FileAudioIO, NullAudioIO, SoundDeviceAudioIO
+    from .audio.io import FileAudioIO, NullAudioIO, SoundDeviceAudioIO, output_device_name
     from .brain import BrainOptions, FakeBrain, make_brain
     from .prompts import spoken_system_prompt
     from .session import SessionOptions, VoiceSession
@@ -418,7 +437,8 @@ def build_session(cfg: Config) -> tuple[Any, Any]:
             audio = NullAudioIO(tts.sample_rate, out_wav, reference)
         else:
             audio = SoundDeviceAudioIO(tts.sample_rate, reference, cfg.input_device, cfg.output_device)
-        aec = make_echo_canceller(not cfg.headphones, cfg.aec_delay_ms or 0, warn=log)
+        aec = make_echo_canceller(live_aec_enabled(cfg, None if out_wav else output_device_name(cfg.output_device)),
+                                  cfg.aec_delay_ms or 0, warn=log)
     if headless:
         log(f"spoken audio -> {out_wav}")
     min_speech_ms, barge_in_ms = turn_timing(cfg)

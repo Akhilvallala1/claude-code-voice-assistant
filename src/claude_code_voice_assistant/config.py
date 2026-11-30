@@ -60,6 +60,7 @@ class Config:
     push_to_talk: bool = False
     # audio
     headphones: bool = False
+    force_headphones: bool = False  # keep AEC off even on built-in speakers
     aec_delay_ms: int | None = None  # None = use measured device latency
     aec_ref_offset_ms: float = 0.0
     input_device: str | None = None
@@ -67,7 +68,7 @@ class Config:
     # speech output
     tool_status: bool = False  # spoken tool announcements (always shown on screen)
     tool_status_interval_s: float = 4.0
-    max_backup_sentences: int = 3
+    max_backup_sentences: int = 2
     max_sentence_chars: int = 220
     first_clause_chars: int = 40
     # diagnostics / test modes
