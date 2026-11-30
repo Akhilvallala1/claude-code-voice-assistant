@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import os
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
 from .base import Brain, BrainEvent, BrainOptions, TextDelta, ToolUse, TurnDone
@@ -65,6 +64,29 @@ def map_message(msg: Any, st: _TurnState) -> list[BrainEvent]:
     return out
 
 
+CONFIRM_TOOLS_MATCHER = "Bash|Write|Edit|MultiEdit|NotebookEdit"
+CONFIRM_TIMEOUT_S = 300  # a spoken yes/no can take a while; SDK default is 60 s
+
+
+def make_confirm_hook(confirm: Callable[[str, dict[str, Any]], Awaitable[bool]]) -> Callable[..., Any]:
+    """Wrap ``confirm(tool_name, tool_input)`` as an SDK PreToolUse hook callback."""
+
+    async def _hook(hook_input: Any, tool_use_id: str | None, context: Any) -> dict[str, Any]:
+        name = str(hook_input.get("tool_name", "")) if isinstance(hook_input, dict) else ""
+        tin = hook_input.get("tool_input") if isinstance(hook_input, dict) else None
+        try:
+            ok = bool(await confirm(name, tin if isinstance(tin, dict) else {}))
+        except Exception as e:  # never fail open
+            ok, why = False, f"confirmation failed: {type(e).__name__}"
+        else:
+            why = "approved by user" if ok else "declined by user"
+        return {"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                       "permissionDecision": "allow" if ok else "deny",
+                                       "permissionDecisionReason": why}}
+
+    return _hook
+
+
 class SdkBrain(Brain):
     def __init__(self, opts: BrainOptions, client_factory: Callable[[Any], Any] | None = None) -> None:
         self.opts = opts
@@ -72,6 +94,7 @@ class SdkBrain(Brain):
         self._client: Any = None
         self._turn: _TurnState | None = None
         self.session_id = opts.resume
+        self.slash_commands: list[str] = []
 
     def build_options(self) -> Any:
         from claude_agent_sdk import ClaudeAgentOptions
@@ -81,7 +104,11 @@ class SdkBrain(Brain):
             include_partial_messages=True,
             permission_mode=o.permission_mode,
             system_prompt={"type": "preset", "preset": "claude_code", "append": o.system_prompt_append},
-            setting_sources=["user", "project", "local"],
+            setting_sources=["user", "project", "local"] if o.project_settings else ["user"],
+            # Subscription auth: blank any API key for the child only. The SDK merges os.environ
+            # under options.env, so a key cannot be removed, only overridden; the CLI treats an
+            # empty ANTHROPIC_API_KEY as unset.
+            env={"ANTHROPIC_API_KEY": ""},
         )
         if o.cwd:
             kw["cwd"] = o.cwd
@@ -97,11 +124,17 @@ class SdkBrain(Brain):
             kw["continue_conversation"] = True
         if o.max_turns:
             kw["max_turns"] = o.max_turns
+        if o.can_use_tool is not None:
+            kw["can_use_tool"] = o.can_use_tool  # SDK routes it via --permission-prompt-tool stdio
+        if o.pre_tool_confirm is not None:
+            from claude_agent_sdk import HookMatcher
+
+            kw["hooks"] = {"PreToolUse": [HookMatcher(matcher=CONFIRM_TOOLS_MATCHER,
+                                                      hooks=[make_confirm_hook(o.pre_tool_confirm)],
+                                                      timeout=CONFIRM_TIMEOUT_S)]}
         return ClaudeAgentOptions(**kw)
 
     async def connect(self) -> None:
-        # Subscription auth: never let a stray API key take precedence.
-        os.environ.pop("ANTHROPIC_API_KEY", None)
         if self._factory is not None:
             self._client = self._factory(self.opts)
         else:
@@ -118,6 +151,10 @@ class SdkBrain(Brain):
         try:
             await self._client.query(text)
             async for msg in self._client.receive_response():
+                if type(msg).__name__ == "SystemMessage" and getattr(msg, "subtype", None) == "init":
+                    data = getattr(msg, "data", None) or {}
+                    if isinstance(data, dict):
+                        self.slash_commands = [str(c) for c in data.get("slash_commands") or []]
                 for ev in map_message(msg, st):
                     if isinstance(ev, TurnDone):
                         if ev.session_id:

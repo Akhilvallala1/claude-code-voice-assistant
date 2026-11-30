@@ -51,6 +51,18 @@ def _talk_args(p: argparse.ArgumentParser) -> None:
                    help="continue the most recent Claude Code session in --cwd")
     g.add_argument("--brain", choices=("sdk", "cli"), help="sdk = Claude Agent SDK (default); cli = `claude -p` stream-json fallback")
     g.add_argument("--claude-cli", metavar="PATH", help="claude executable for --brain cli (default: claude)")
+    g.add_argument("--project-settings", **T(),
+                   help="also load the project's .claude/settings.json and settings.local.json. WARNING: their "
+                   "hooks run shell commands on every prompt, even in plan mode; only for repos you trust "
+                   "(default: user settings only)")
+    g.add_argument("--no-confirm-tools", dest="confirm_tools", action="store_const", const=False, default=None,
+                   help="outside plan mode, do NOT ask for a spoken 'yes, do it' before Bash/Write/Edit (default: ask)")
+    g.add_argument("--i-understand-voice-risk", **T(),
+                   help="required for --permission-mode bypassPermissions from voice")
+    g.add_argument("--allow-unsafe-mode-from-talk", **T(),
+                   help="allow a non-plan permission mode when started from inside Claude Code (/talk)")
+    g.add_argument("--no-spoken-commands", dest="spoken_commands", action="store_const", const=False, default=None,
+                   help="do not map 'run code review' etc. to slash commands")
     g.add_argument("--speak-position", choices=("end", "start"),
                    help="where Claude puts its <spoken> summary: end (default) or start (lower latency on long replies)")
 
@@ -96,8 +108,14 @@ def _talk_args(p: argparse.ArgumentParser) -> None:
                    help="do not speak tool status lines (default)")
 
     g = p.add_argument_group("diagnostics and headless test modes")
-    g.add_argument("--latency", **T(), help="print a per-turn latency breakdown (also logged as JSONL in the cache dir)")
-    g.add_argument("--latency-log", help="JSONL latency log path")
+    g.add_argument("--latency", **T(), help="print a per-turn latency breakdown (also logged as JSONL in the cache dir: "
+                   "timings only, file mode 0600, rotated at 5 MB)")
+    g.add_argument("--latency-log", help="JSONL latency log path (timings only unless --log-content)")
+    g.add_argument("--log-content", **T(), help="also write transcripts, replies and spoken text to the latency log "
+                   "(privacy: these may contain file contents or secrets)")
+    g.add_argument("--debug-log", metavar="FILE", help="JSONL debug event log: state transitions, brain message types, "
+                   "interrupts, playback heartbeat, watchdog dumps (timings only, mode 0600)")
+    g.add_argument("--keep-audio", **T(), help="keep the temporary reply.wav of --text/--wav runs")
     g.add_argument("--text", **T(), help="type messages instead of speaking (no microphone needed)")
     g.add_argument("--wav", metavar="FILE.wav", help="use a wav file as the microphone, exit after the reply")
     g.add_argument("--out-wav", metavar="FILE.wav", help="write spoken audio to a wav instead of the speakers")
@@ -183,6 +201,8 @@ TALK_KEYS = {
     "tts_speaker", "num_threads", "vad_threshold", "endpoint_ms", "min_speech_ms", "barge_in_ms", "barge_in_grace_ms",
     "silence_timeout_s", "end_phrases", "push_to_talk", "headphones", "force_headphones", "aec_delay_ms", "aec_ref_offset_ms",
     "input_device", "output_device", "tool_status", "first_clause_chars", "latency", "latency_log", "text", "wav", "out_wav", "fake", "quiet",
+    "keep_audio", "debug_log", "log_content", "project_settings", "confirm_tools", "i_understand_voice_risk",
+    "allow_unsafe_mode_from_talk", "spoken_commands",
 }
 
 
@@ -215,7 +235,28 @@ def main(argv: list[str] | None = None) -> int:
     except (ValueError, ModelError) as e:
         print(f"claude-talk: error: {e}", file=sys.stderr)
         return 2
+    except AudioSetupError as e:
+        print(f"claude-talk: error: {e}", file=sys.stderr)
+        return 2
     return 0
+
+
+class AudioSetupError(RuntimeError):
+    """Missing PortAudio, unreadable wav, AEC backend failure: one line, exit 2, no traceback."""
+
+
+def _audio_error(e: BaseException, cfg: Config) -> AudioSetupError:
+    import wave
+
+    msg = str(e).strip().splitlines()[0] if str(e).strip() else type(e).__name__
+    if isinstance(e, FileNotFoundError) and cfg.wav:
+        return AudioSetupError(f"wav file not found: {cfg.wav}")
+    if isinstance(e, (wave.Error, EOFError)) or (cfg.wav and isinstance(e, ValueError)):
+        return AudioSetupError(f"not a readable wav file: {cfg.wav} ({msg})")
+    if "portaudio" in msg.lower():
+        return AudioSetupError(f"PortAudio not found ({msg}). Install it (macOS: brew install portaudio; "
+                               "Debian/Ubuntu: sudo apt install libportaudio2), or use --text / --wav")
+    return AudioSetupError(f"audio setup failed: {type(e).__name__}: {msg}")
 
 
 # ---------------------------------------------------------------------------
@@ -346,6 +387,16 @@ def _doctor_lines(model_dir: str | None) -> list[tuple[str, str, str]]:
             "run `claude` and log in, or `claude setup-token`")
     if os.environ.get("ANTHROPIC_API_KEY"):
         add("warn", "ANTHROPIC_API_KEY", "set: claude-talk removes it for the Claude session so your subscription is used")
+    from .brain.base import find_project_claude_settings
+
+    ps = find_project_claude_settings(cfg.cwd or os.getcwd())
+    if ps.get("hooks") or ps.get("permissions"):
+        what = (f"hooks {', '.join(ps['hooks'])}" if ps.get("hooks") else "") + (
+            (" and " if ps.get("hooks") else "") + "permission rules" if ps.get("permissions") else "")
+        add("ok" if not cfg.project_settings else "warn", "project settings",
+            f"{', '.join(ps.get('files', []))} define {what}; "
+            + ("LOADED (--project-settings): hooks run on every prompt, even in plan mode" if cfg.project_settings
+               else "ignored by claude-talk (use --project-settings to load them)"))
     pm = cfg.permission_mode
     add("ok" if pm in ("plan", "default") else "warn", "permission mode",
         pm + ("" if pm in ("plan", "default") else ": Claude may change files/run commands from voice requests"))
@@ -415,6 +466,17 @@ def build_session(cfg: Config) -> tuple[Any, Any]:
                           allowed_tools=cfg.allowed_tools, disallowed_tools=cfg.disallowed_tools, resume=cfg.resume,
                           continue_conversation=cfg.continue_session,
                           system_prompt_append=spoken_system_prompt(cfg.speak_position), claude_cli=cfg.claude_cli)
+        if hasattr(bo, "project_settings"):
+            bo.project_settings = bool(cfg.project_settings)
+        if cfg.project_settings:
+            from .brain.base import find_project_claude_settings
+
+            ps = find_project_claude_settings(cfg.cwd or os.getcwd())
+            if ps.get("hooks"):
+                log(f"WARNING: --project-settings: this project defines hooks ({', '.join(ps['hooks'])}) in "
+                    f"{', '.join(ps.get('files', []))}; they run shell commands on every prompt, even in plan mode.")
+            elif ps.get("permissions"):
+                log("note: --project-settings: the project's permission rules are loaded")
         brain = make_brain(cfg.brain, bo)
         if cfg.permission_mode in ("acceptEdits", "bypassPermissions", "dontAsk", "auto"):
             log(f"WARNING: permission mode {cfg.permission_mode}: Claude can change files"
@@ -425,20 +487,43 @@ def build_session(cfg: Config) -> tuple[Any, Any]:
     headless = cfg.text or cfg.wav is not None
     out_wav = cfg.out_wav
     if headless and out_wav is None:
-        out_wav = str(Path(tempfile.mkdtemp(prefix="claude-talk-")) / "reply.wav")
+        tmpd = tempfile.mkdtemp(prefix="claude-talk-")
+        if not cfg.keep_audio:
+            _TEMP_DIRS.append(tmpd)  # CT-17: removed at exit
+        out_wav = str(Path(tmpd) / "reply.wav")
     reference = ReferenceBuffer(cfg.aec_ref_offset_ms)
     aec = None
-    if cfg.text:
-        audio = NullAudioIO(tts.sample_rate, out_wav, reference)
-    elif cfg.wav:
-        audio = FileAudioIO(cfg.wav, tts.sample_rate, out_wav, reference)
-    else:
-        if out_wav:
+    try:
+        if cfg.text:
             audio = NullAudioIO(tts.sample_rate, out_wav, reference)
+        elif cfg.wav:
+            audio = FileAudioIO(cfg.wav, tts.sample_rate, out_wav, reference)
         else:
-            audio = SoundDeviceAudioIO(tts.sample_rate, reference, cfg.input_device, cfg.output_device)
-        aec = make_echo_canceller(live_aec_enabled(cfg, None if out_wav else output_device_name(cfg.output_device)),
-                                  cfg.aec_delay_ms or 0, warn=log)
+            if out_wav:
+                audio = NullAudioIO(tts.sample_rate, out_wav, reference)
+            else:
+                audio = SoundDeviceAudioIO(tts.sample_rate, reference, cfg.input_device, cfg.output_device)
+    except (OSError, EOFError, ValueError) as e:
+        raise _audio_error(e, cfg) from None
+    except Exception as e:
+        import wave
+
+        if isinstance(e, wave.Error):
+            raise _audio_error(e, cfg) from None
+        raise
+    if not cfg.text and not cfg.wav:
+        want_aec = live_aec_enabled(cfg, None if out_wav else output_device_name(cfg.output_device))
+        aec = make_echo_canceller(want_aec, cfg.aec_delay_ms or 0, warn=lambda m: None)
+        if want_aec and not getattr(aec, "available", False) and not out_wav and not cfg.fake:
+            # CT-01: speaker mode without AEC is a self-echo loop: refuse instead of degrading silently
+            from .audio.aec import aec_backend_available
+
+            _, why = aec_backend_available()
+            hint = ("--headphones was set but the output looks like built-in speakers, so AEC is required. "
+                    if cfg.headphones else "")
+            raise AudioSetupError(f"echo cancellation is required in speaker mode but the backend is {why}. {hint}"
+                                  "Install it (pip install 'livekit>=1,<2' in the claude-talk environment) or, "
+                                  "if you really wear headphones, pass --headphones --force-headphones.")
     if headless:
         log(f"spoken audio -> {out_wav}")
     min_speech_ms, barge_in_ms = turn_timing(cfg)
@@ -451,7 +536,10 @@ def build_session(cfg: Config) -> tuple[Any, Any]:
                         max_backup_sentences=cfg.max_backup_sentences, max_sentence_chars=cfg.max_sentence_chars,
                         first_clause_chars=cfg.first_clause_chars,
                         show_latency=cfg.latency, latency_log=lat_log, exit_after_reply=cfg.wav is not None,
-                        quiet=cfg.quiet)
+                        quiet=cfg.quiet, log_content=bool(cfg.log_content),
+                        debug_log=Path(cfg.debug_log).expanduser() if cfg.debug_log else None,
+                        confirm_tools=bool(cfg.confirm_tools) and cfg.permission_mode != "plan" and not cfg.fake,
+                        spoken_commands=bool(cfg.spoken_commands))
     session = VoiceSession(brain, audio, vad, stt, tts, so, aec=aec, reference=reference)
     if cfg.aec_delay_ms is not None and aec is not None:
         aec.set_delay_ms(cfg.aec_delay_ms)
@@ -522,11 +610,44 @@ def _connect_reason(e: BaseException) -> str:
     return msg[:200].rstrip(".")
 
 
+_TEMP_DIRS: list[str] = []
+
+
+def _cleanup_temp_dirs() -> None:
+    while _TEMP_DIRS:
+        shutil.rmtree(_TEMP_DIRS.pop(), ignore_errors=True)
+
+
+def check_mode_safety(cfg: Config, env: dict[str, str] | None = None) -> str | None:
+    """CT-11/CT-13: refuse risky permission modes from voice unless explicitly acknowledged."""
+    env = dict(os.environ if env is None else env)
+    pm = cfg.permission_mode
+    if cfg.fake:
+        return None
+    if pm != "plan" and env.get("CLAUDECODE") and not cfg.allow_unsafe_mode_from_talk:
+        return (f"claude-talk: refusing --permission-mode {pm} when started from inside Claude Code (/talk). "
+                "Plan mode is the only mode /talk may start; pass --allow-unsafe-mode-from-talk if YOU asked for it.")
+    if pm == "bypassPermissions" and not cfg.i_understand_voice_risk:
+        return ("claude-talk: refusing bypassPermissions from voice: a misheard or echoed phrase could run any "
+                "command. Pass --i-understand-voice-risk to allow it.")
+    if cfg.brain == "cli" and pm != "plan" and cfg.confirm_tools:
+        return ("claude-talk: --brain cli cannot ask for spoken tool confirmation; use the default sdk brain, "
+                "plan mode, or --no-confirm-tools.")
+    return None
+
+
 def cmd_talk(cfg: Config) -> int:
-    err = check_cwd(cfg)
+    err = check_cwd(cfg) or check_mode_safety(cfg)
     if err:
         print(err, file=sys.stderr)
         return 2
+    try:
+        return _cmd_talk(cfg)
+    finally:
+        _cleanup_temp_dirs()
+
+
+def _cmd_talk(cfg: Config) -> int:
     session, reader = build_session(cfg)
 
     async def runner():
@@ -551,6 +672,11 @@ def cmd_talk(cfg: Config) -> int:
     except Exception as e:
         if not _is_connect_error(e):
             raise
+        if cfg.continue_session and not cfg.fake:
+            # /talk starts with --continue; a folder with no earlier Claude Code session starts fresh
+            print("[claude-talk] no previous session to continue here; starting a new one", file=sys.stderr)
+            cfg.continue_session = False
+            return _cmd_talk(cfg)
         print(f"claude-talk: could not connect to Claude Code: {_connect_reason(e)}. {CONNECT_HINT}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:

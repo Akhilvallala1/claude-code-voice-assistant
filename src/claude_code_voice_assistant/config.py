@@ -79,6 +79,15 @@ class Config:
     out_wav: str | None = None
     fake: bool = False
     quiet: bool = False
+    keep_audio: bool = False  # keep the temp reply.wav of --text/--wav runs
+    debug_log: str | None = None  # timings/state only, mode 0600
+    log_content: bool = False  # include transcripts/replies in the latency log
+    # safety
+    project_settings: bool = False  # load .claude/settings*.json of the project (hooks run!)
+    confirm_tools: bool = True  # outside plan mode: spoken "yes, do it" before Bash/Write/Edit
+    i_understand_voice_risk: bool = False  # required for bypassPermissions from voice
+    allow_unsafe_mode_from_talk: bool = False  # non-plan modes when launched from Claude Code (/talk)
+    spoken_commands: bool = True
 
 
 ENV_PREFIX = "CCVA_"

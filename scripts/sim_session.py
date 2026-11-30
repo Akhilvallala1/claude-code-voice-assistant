@@ -57,9 +57,9 @@ class ScriptedMicIO:
         self.writes: list[tuple[float, int]] = []  # every block handed to the output device
         orig = self.playback.write
 
-        def write(x, _orig=orig):
+        def write(x, gen=None, _orig=orig):
             self.writes.append((time.monotonic(), len(x)))
-            _orig(x)
+            return _orig(x, gen=gen)
         self.playback.write = write
 
     def say(self, stereo48: np.ndarray) -> float:

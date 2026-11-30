@@ -22,7 +22,18 @@ def test_breakdown_and_total(tmp_path):
     assert f"first audio {exp:.0f} ms" in t.format()
     rec = json.loads(log.read_text().strip())
     assert rec["turn"] == 1 and rec["total_ms"] == pytest.approx(exp)
-    assert rec["transcript"] == "hi"
+    assert "transcript" not in rec  # CT-10: timings only by default
+    import os
+    import stat
+
+    if os.name != "nt":
+        assert stat.S_IMODE(log.stat().st_mode) == 0o600
+    tr2 = LatencyTracker(clock=lambda: 0.0, log_path=tmp_path / "c.jsonl", log_content=True)
+    tr2.new_turn()
+    tr2.mark("speech_end", 1.0)
+    tr2.note("transcript", "hi")
+    tr2.finish_turn()
+    assert json.loads((tmp_path / "c.jsonl").read_text())["transcript"] == "hi"
     assert tr.summary()["median_ms"] == pytest.approx(exp)
 
 

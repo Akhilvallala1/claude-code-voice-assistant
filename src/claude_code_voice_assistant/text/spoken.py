@@ -126,13 +126,26 @@ class SpokenTagParser:
 _FENCE_RE = re.compile(r"```.*?(?:```|\Z)", re.S)
 _INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
 _URL_RE = re.compile(r"\b(?:https?://|www\.)\S+", re.I)
+_EXT = (r"(?:py|pyi|js|mjs|cjs|ts|tsx|jsx|json|toml|yaml|yml|md|rst|txt|rs|go|java|kt|c|h|cc|cpp|hpp|sh|cfg|ini|"
+        r"lock|html|css|env|log|csv|xml|sql|ipynb|rb|php|swift|lua)")
 _PATH_RE = re.compile(
-    r"(?:(?<=\s)|^)(?:~|\.{1,2})?(?:[/\\][\w.\-@]+)+[/\\]?|\b[\w\-]+(?:[/\\][\w.\-@]+)+|\b[\w\-]+\.(?:py|js|ts|tsx|jsx|json|toml|yaml|yml|md|txt|rs|go|java|c|h|cpp|hpp|sh|cfg|ini|lock|html|css)\b"
+    r"(?:(?<=[\s(\[\"'])|^)(?:~|\.{1,2})?(?:[/\\][\w.\-@]+)+[/\\]?"  # /abs, ~/x, ./x
+    r"|\b[\w\-.]+(?:[/\\][\w.\-@]+){2,}[/\\]?"  # a/b/c
+    r"|\b[\w\-]+[/\\][\w\-@.]*\." + _EXT + r"\b"  # dir/file.ext
+    r"|\b[\w\-]+(?:\.[\w\-]+)*\." + _EXT + r"\b"  # file.ext
+    r"|(?:(?<=[\s(\[\"'])|^)\.[A-Za-z][\w\-]*(?:\.[\w\-]+)*"  # dotfiles: .env, .gitignore
+)
+# Secrets and token-like strings are never read aloud.
+_SECRET_RE = re.compile(
+    r"\b(?:sk|pk|rk|ghp|gho|ghs|xox[abprs])[-_][\w\-]+"
+    r"|\b[0-9a-fA-F]{20,}\b"
+    r"|(?<![\w/+])(?=[\w+/\-]*\d)(?=[\w+/\-]*[A-Za-z])[\w+/\-]{20,}={0,2}(?![\w/+])"
 )
 _TABLE_ROW_RE = re.compile(r"^\s*\|.*\|\s*$", re.M)
 _HEADER_RE = re.compile(r"^\s{0,3}#{1,6}\s*", re.M)
 _BULLET_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+", re.M)
-_EMPH_RE = re.compile(r"(\*\*|__|\*|_|~~)(?=\S)(.+?)(?<=\S)\1")
+# Asterisk/tilde emphasis anywhere; underscore emphasis only at word boundaries (keeps snake_case).
+_EMPH_RE = re.compile(r"(\*\*|\*|~~)(?=\S)(.+?)(?<=\S)\1|(?<!\w)(__|_)(?=\S)(.+?)(?<=\S)\3(?!\w)")
 _LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]*\)")
 _HTML_RE = re.compile(r"</?[A-Za-z][^>]*>")
 _HR_RE = re.compile(r"^\s*(?:-{3,}|\*{3,}|_{3,})\s*$", re.M)
@@ -140,18 +153,40 @@ _HR_RE = re.compile(r"^\s*(?:-{3,}|\*{3,}|_{3,})\s*$", re.M)
 NOTHING_SPEAKABLE = "I replied on screen."
 
 
+def _emph(m: re.Match) -> str:
+    return m.group(2) if m.group(2) is not None else m.group(4)
+
+
+def _inline_code(m: re.Match) -> str:
+    """Inline code naming a file or URL becomes "a file"/"a link" (keeps the sentence whole)."""
+    inner = m.group(0)[1:-1].strip()
+    if _URL_RE.fullmatch(inner):
+        return " a link "
+    if _PATH_RE.fullmatch(inner):
+        return " a file "
+    return " "
+
+
+def _redact(t: str) -> str:
+    """URLs -> "a link", paths -> "a file", secrets and token-like strings dropped."""
+    t = _URL_RE.sub(" a link ", t)
+    t = _SECRET_RE.sub(" ", t)
+    t = _PATH_RE.sub(" a file ", t)
+    return re.sub(r"\b(a (?:file|link))(?:\s+\1\b)+", r"\1", t)
+
+
 def strip_for_speech(text: str) -> str:
     t = _FENCE_RE.sub(" ", text)
-    t = _INLINE_CODE_RE.sub(" ", t)
+    t = _INLINE_CODE_RE.sub(_inline_code, t)
     t = _LINK_RE.sub(r"\1", t)
-    t = _URL_RE.sub(" ", t)
+    t = _URL_RE.sub(" a link ", t)
     t = _TABLE_ROW_RE.sub(" ", t)
     t = _HR_RE.sub(" ", t)
     t = _HEADER_RE.sub("", t)
     t = _BULLET_RE.sub("", t)
-    t = _EMPH_RE.sub(r"\2", t)
     t = _HTML_RE.sub(" ", t)
-    t = _PATH_RE.sub(" ", t)
+    t = _redact(t)
+    t = _EMPH_RE.sub(_emph, t)
     t = re.sub(r"[*#|>`]+", " ", t)
     # bullets/headers become sentence-like lines
     lines = [ln.strip() for ln in t.splitlines()]
@@ -184,9 +219,9 @@ def backup_speech(text: str, max_sentences: int = 2) -> str:
 
 def clean_spoken(text: str) -> str:
     """Light cleanup of tag content before TTS (defensive: strip markdown/code)."""
-    t = _INLINE_CODE_RE.sub(" ", text)
-    t = _URL_RE.sub(" ", t)
-    t = _EMPH_RE.sub(r"\2", t)
+    t = _INLINE_CODE_RE.sub(_inline_code, text)
+    t = _redact(t)
+    t = _EMPH_RE.sub(_emph, t)
     t = re.sub(r"[*#`|]+", " ", t)
     t = re.sub(r"\s+([.,!?;:])", r"\1", t)
     return re.sub(r"\s{2,}", " ", t).strip()

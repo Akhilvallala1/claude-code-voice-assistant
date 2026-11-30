@@ -10,6 +10,7 @@ echo canceller sees exactly what was played.
 
 from __future__ import annotations
 
+import logging
 import re
 import threading
 import time
@@ -25,9 +26,27 @@ from .wavio import StreamResampler, read_wav, resample, write_wav
 
 MicCallback = Callable[[np.ndarray], None]
 
+log = logging.getLogger(__name__)
+
+
+def _pa_time(t, name: str) -> float | None:
+    """A PortAudio callback time field, or None if the host API does not provide it (0)."""
+    try:
+        v = float(getattr(t, name))
+    except (AttributeError, TypeError, ValueError):
+        return None
+    return v if v > 0 else None
+
 
 class PlaybackBuffer:
-    """Thread-safe FIFO of output samples at the output sample rate."""
+    """Thread-safe FIFO of output samples at the output sample rate.
+
+    ``generation`` guards against stale writes: a producer captures it (or the value returned
+    by :meth:`bump`), passes it to :meth:`write`, and :meth:`clear` increments it under the
+    same lock, so a chunk checked before a barge-in can never be queued after it.
+    ``last_read_t`` (``time.monotonic()`` of the last :meth:`read`) is the output callback
+    heartbeat for a playout watchdog.
+    """
 
     def __init__(self, sample_rate: int, reference: ReferenceBuffer | None = None) -> None:
         self.sample_rate = sample_rate
@@ -42,18 +61,37 @@ class PlaybackBuffer:
         self.on_start: Callable[[], None] | None = None  # first real sample of a burst written
         self.on_idle: Callable[[], None] | None = None  # queue ran dry after playing
         self.samples_played = 0
+        self.generation = 0
+        self.stale_writes = 0
+        self.last_read_t: float | None = None
 
-    def write(self, samples: np.ndarray) -> None:
+    def write(self, samples: np.ndarray, gen: int | None = None) -> bool:
+        """Queue samples. With ``gen``, they are dropped (returns False) if a clear happened since."""
         x = np.asarray(samples, dtype=np.float32).reshape(-1)
-        if len(x) == 0:
-            return
         with self._lock:
+            if gen is not None and gen != self.generation:
+                self.stale_writes += 1
+                return False
+            if len(x) == 0:
+                return True
             self._chunks.append(x)
             self._queued += len(x)
+        return True
 
-    def clear(self) -> None:
-        """Drop everything queued (barge-in). Takes effect on the next block."""
+    def bump(self) -> int:
+        """Invalidate pending writers without clearing the queue; returns the new generation."""
         with self._lock:
+            self.generation += 1
+            return self.generation
+
+    def clear(self, gen: int | None = None) -> int:
+        """Drop everything queued (barge-in). Takes effect on the next block.
+
+        Increments ``generation`` (or sets it to ``gen`` if given) and returns it.
+        """
+        with self._lock:
+            self.generation = self.generation + 1 if gen is None else gen
+            new_gen = self.generation
             self._chunks.clear()
             self._offset = 0
             self._queued = 0
@@ -64,6 +102,7 @@ class PlaybackBuffer:
             self.reference.clear()
         if was and self.on_idle:
             self.on_idle()
+        return new_gen
 
     def pause(self) -> None:
         """Output silence but keep everything queued (barge-in phase 1)."""
@@ -89,8 +128,12 @@ class PlaybackBuffer:
         with self._lock:
             return self._playing or self._queued > 0
 
-    def read(self, n: int) -> np.ndarray:
-        """Return exactly ``n`` samples for the device (zero padded) and feed the AEC reference."""
+    def read(self, n: int, t_dac: float | None = None) -> np.ndarray:
+        """Return exactly ``n`` samples for the device (zero padded) and feed the AEC reference.
+
+        ``t_dac`` is the time the first sample reaches the DAC (PortAudio stream clock), if known.
+        """
+        self.last_read_t = time.monotonic()
         out = np.zeros(n, dtype=np.float32)
         got = 0
         fire_start = fire_idle = False
@@ -113,7 +156,13 @@ class PlaybackBuffer:
                 fire_idle = True
             self.samples_played += got
         if self.reference is not None:
-            self.reference.push(self._ref_rs.process(out))
+            y = self._ref_rs.process(out)
+            # the resampler output ends where this block ends
+            t0 = None if t_dac is None else t_dac + n / self.sample_rate - len(y) / SR
+            if t0 is None:
+                self.reference.push(y)
+            else:
+                self.reference.push(y, t0)
         if fire_start and self.on_start:
             self.on_start()
         if fire_idle and self.on_idle:
@@ -263,6 +312,10 @@ class SoundDeviceAudioIO:
         self._in = None
         self._out = None
         self.status_errors = 0
+        # ADC time (PortAudio stream clock) of the mic frame being delivered to on_mic_frame, or
+        # None if the host API gives no timestamps. Read it synchronously inside the callback to
+        # align the AEC reference by time: ``reference.pop_frame(io.mic_frame_adc_time)``.
+        self.mic_frame_adc_time: float | None = None
 
     def _input_format(self) -> tuple[int, int]:
         """Native sample rate and channel count of the input device (fallback 48 kHz)."""
@@ -271,8 +324,9 @@ class SoundDeviceAudioIO:
             info = self._sd.query_devices(self.input_device, "input")
             sr = int(round(float(info.get("default_samplerate") or 48000))) or 48000
             ch = max(1, min(2, int(info.get("max_input_channels") or 1)))
-        except Exception:
-            pass
+        except Exception as e:
+            log.warning("could not query input device %r (%s: %s); assuming %d Hz, %d channel(s)",
+                        self.input_device, type(e).__name__, e, sr, ch)
         return sr, ch
 
     def start(self, on_mic_frame: MicCallback) -> None:
@@ -284,13 +338,15 @@ class SoundDeviceAudioIO:
         def in_cb(indata, frames, t, status):
             if status:
                 self.status_errors += 1
-            for f in conv.process(indata):
+            frames_out = conv.process(indata, _pa_time(t, "inputBufferAdcTime"))
+            for f, ta in zip(frames_out, conv.last_frame_times, strict=True):
+                self.mic_frame_adc_time = ta
                 on_mic_frame(f)
 
         def out_cb(outdata, frames, t, status):
             if status:
                 self.status_errors += 1
-            outdata[:, 0] = self.playback.read(frames)
+            outdata[:, 0] = self.playback.read(frames, _pa_time(t, "outputBufferDacTime"))
 
         self._out = sd.OutputStream(samplerate=self.playback.sample_rate, channels=1, dtype="float32",
                                     blocksize=self.playback.sample_rate // 100, device=self.output_device,
@@ -333,6 +389,7 @@ class MicConverter:
         self.in_sr = in_sr
         self._rs = StreamResampler(in_sr, SR)
         self._pending = np.zeros(0, dtype=np.float32)
+        self.last_frame_times: list[float | None] = []  # ADC time of each frame from the last process()
         # anti-alias low-pass (windowed sinc, ~7.2 kHz) before the linear decimation
         self._fir: np.ndarray | None = None
         if in_sr > SR:
@@ -342,8 +399,11 @@ class MicConverter:
             self._fir = (h / h.sum()).astype(np.float32)
             self._hist = np.zeros(taps - 1, dtype=np.float32)
 
-    def process(self, block: np.ndarray) -> list[np.ndarray]:
+    def process(self, block: np.ndarray, t_adc: float | None = None) -> list[np.ndarray]:
+        """Frames completed by this block. ``t_adc`` (capture time of the block's first sample)
+        gives each frame's approximate capture time in ``last_frame_times`` (filter delay ignored)."""
         x = np.asarray(block, dtype=np.float32)
+        n_in = x.shape[0]
         mono = (x.mean(axis=1) if x.ndim == 2 else x.reshape(-1)).astype(np.float32)
         if self._fir is not None and len(mono):
             ext = np.concatenate([self._hist, mono])
@@ -354,6 +414,11 @@ class MicConverter:
         n = len(buf) // FRAME
         out = [buf[i * FRAME:(i + 1) * FRAME].copy() for i in range(n)]
         self._pending = buf[n * FRAME:].copy()
+        if t_adc is None:
+            self.last_frame_times = [None] * n
+        else:
+            end = t_adc + n_in / self.in_sr - len(self._pending) / SR  # end of the last frame
+            self.last_frame_times = [end - (n - i) * FRAME / SR for i in range(n)]
         return out
 
 

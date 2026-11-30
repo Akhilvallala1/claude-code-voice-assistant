@@ -18,16 +18,18 @@ import numpy as np
 from .audio.aec import FRAME, SR, EchoCanceller, NullEchoCanceller, ReferenceBuffer
 from .audio.gain import normalize_gain
 from .brain.base import Brain, TextDelta, ToolUse, TurnDone
-from .latency import LatencyTracker
+from .latency import DebugLog, LatencyTracker
 from .speech.stt import STT
 from .speech.tts import TTS
 from .speech.vad import VAD
 from .text.echo import SpokenEchoGuard
+from .text.slash import SlashMatch, is_confirmation, is_denial, map_spoken_command
 from .text.splitter import SentenceSplitter
 from .text.spoken import SpokenTagParser, backup_speech, clean_spoken, speakable_tag
 from .text.tool_status import ToolStatusAnnouncer
 from .turn import (
     Action,
+    Cancelled,
     EndSession,
     InterruptBrain,
     PausePlayback,
@@ -42,7 +44,11 @@ from .turn import (
     UtteranceStarted,
     gate_transcript,
     is_end_phrase,
+    starts_with_interrupt_word,
 )
+
+# tools that change files or run commands: spoken confirmation outside plan mode (CT-13)
+CONFIRM_TOOLS = frozenset({"Bash", "Write", "Edit", "MultiEdit", "NotebookEdit"})
 
 
 class BrainConnectError(RuntimeError):
@@ -93,6 +99,22 @@ class SessionOptions:
     drain_timeout_s: float = 8.0  # interrupted turn must reach its result within this time
     first_clause_chars: int = 0  # >0: speak the first clause of a reply as soon as it is complete
     quiet: bool = False
+    # AEC off (NullEchoCanceller): hands-free barge-in must start with an interrupt word and
+    # needs this much sustained speech (the mic hears Claude raw)
+    no_aec_interrupt_word: bool = True
+    no_aec_barge_in_ms: float = 500.0
+    post_playout_extra_ms: float = 300.0  # LISTENING hold after playout: device latency + this
+    stt_no_text_min_speech_ms: float = 1000.0  # empty STT for this much speech: say so
+    thinking_notice_s: float = 90.0  # no brain event for this long: "Still working..."
+    turn_timeout_s: float = 600.0  # no brain event for this long: abandon the turn and reconnect
+    tool_cue: bool = True  # say "On it." at the first tool use of a turn when nothing was spoken
+    confirm_tools: bool = False  # outside plan mode: spoken "yes, do it" before Bash/Write/Edit
+    confirm_timeout_s: float = 30.0
+    spoken_commands: bool = True  # "run code review" -> /code-review (fixed allow-list)
+    debug_log: Path | None = None
+    log_content: bool = False  # --log-content: transcripts/replies in the latency log
+    max_frame_queue: int = 1000  # 10 s of mic frames; older frames are dropped (counted)
+    playout_stall_s: float = 1.0  # is_playing but no output callback for this long: give up
 
 
 class VoiceSession:
@@ -111,7 +133,18 @@ class VoiceSession:
         self.out = out or sys.stdout
         self.clock = clock
         self.sm = TurnStateMachine(self.opts.turn)
-        self.latency = LatencyTracker(clock, self.opts.latency_log)
+        self._no_aec = False
+        self._adc_times: deque[float | None] = deque()
+        self.dbg = DebugLog(self.opts.debug_log, clock)
+        if self.dbg:
+            self.sm.on_transition = lambda a, b, t: self.dbg("state", frm=a.name, to=b.name)
+        if isinstance(self.aec, NullEchoCanceller) and self.opts.no_aec_interrupt_word and audio is not None:
+            # no AEC: Claude's voice reaches the mic raw. Only "stop, ..." style barge-ins interrupt.
+            # (enforced in _transcribe only when Claude was audible: a barge-in during silent
+            # THINKING cannot be echo, so "...in the source folder" continuations still work)
+            self._no_aec = True
+            self.sm.cfg.barge_in_ms = max(self.sm.cfg.barge_in_ms, self.opts.no_aec_barge_in_ms)
+        self.latency = LatencyTracker(clock, self.opts.latency_log, self.opts.log_content)
         self.announcer = ToolStatusAnnouncer(self.opts.tool_status_interval_s, clock, self.opts.tool_status)
         self.result = SessionResult(None, "")
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -141,6 +174,14 @@ class VoiceSession:
         self._turn_spoken: list[str] = []  # normalized sentences enqueued in the current reply
         self._pause_t: float | None = None
         self._post_pause_speech_ms = 0.0
+        self.frames_dropped = 0
+        self._capture_speech_ms = 0.0
+        self._last_brain_event_t: float | None = None
+        self._turn_notice_given = False
+        self._confirm: asyncio.Future | None = None
+        self._pending_slash: SlashMatch | None = None
+        self._tool_cue_given = False
+        self._bg_tasks: set[asyncio.Future] = set()
         self.echo = SpokenEchoGuard(self.opts.echo_window_s, self.opts.echo_tail_s, self.opts.echo_threshold, clock)
 
     def _event(self, kind: str, detail: str = "") -> None:
@@ -157,11 +198,17 @@ class VoiceSession:
     # ------------------------------------------------------------------ lifecycle
     async def run(self, text_input: Callable[[], str | None] | None = None) -> SessionResult:
         self._loop = asyncio.get_running_loop()
-        self._frames = asyncio.Queue()
+        self._frames = asyncio.Queue(self.opts.max_frame_queue)
         self._tts_q = asyncio.Queue()
         if self.audio is not None:
             pb = self.audio.playback
             pb.on_start = lambda: self._loop.call_soon_threadsafe(self._on_playback_start)
+        if self.opts.confirm_tools:
+            bo = getattr(self.brain, "opts", None)
+            if bo is not None and hasattr(bo, "pre_tool_confirm"):
+                bo.pre_tool_confirm = self.confirm_tool
+            elif hasattr(self.brain, "pre_tool_confirm"):
+                self.brain.pre_tool_confirm = self.confirm_tool
         try:
             await self.brain.connect()
         except Exception as e:
@@ -177,6 +224,8 @@ class VoiceSession:
             self.audio.start(self._on_mic_frame_thread)
             lat = getattr(self.audio, "latency_ms", 0.0) or 0.0
             self.aec.set_delay_ms(int(lat))
+            self.sm.cfg.post_playout_holdoff_ms = float(lat) + self.opts.post_playout_extra_ms
+        tasks.append(asyncio.ensure_future(self._monitor()))
         if text_input is None:
             tasks.append(asyncio.ensure_future(self._frame_loop()))
             hint = "Listening. Say 'goodbye' or 'end talk' to finish, or press Ctrl-C."
@@ -237,15 +286,25 @@ class VoiceSession:
         if loop is None or loop.is_closed():
             return
         try:
-            loop.call_soon_threadsafe(self._frames.put_nowait, frame)
+            # CT-09: capture time of this frame (PortAudio ADC clock) when the backend provides it
+            loop.call_soon_threadsafe(self._put_frame, frame, getattr(self.audio, "mic_frame_adc_time", None))
         except RuntimeError:
             pass  # loop shutting down
+
+    def _put_frame(self, frame: np.ndarray, t_adc: float | None = None) -> None:
+        assert self._frames is not None
+        try:
+            self._frames.put_nowait(frame)
+            self._adc_times.append(t_adc)
+        except asyncio.QueueFull:
+            self.frames_dropped += 1  # event loop stalled: drop rather than grow without bound
 
     async def _frame_loop(self) -> None:
         assert self._frames is not None
         while True:
             frame = await self._frames.get()
-            self.process_frame(frame, self.clock())
+            t_adc = self._adc_times.popleft() if self._adc_times else None
+            self.process_frame(frame, self.clock(), t_adc)
             if self.opts.exit_after_reply and getattr(self.audio, "mic_finished", False):
                 if self._replies_finished > 0 and self.sm.state is State.LISTENING:
                     self.request_stop("wav_done")
@@ -255,8 +314,8 @@ class VoiceSession:
                     self.request_stop("wav_done_no_speech")
                     return
 
-    def process_frame(self, frame: np.ndarray, now: float) -> None:
-        ref = self.reference.pop_frame() if self.reference is not None else np.zeros(FRAME, np.float32)
+    def process_frame(self, frame: np.ndarray, now: float, t_adc: float | None = None) -> None:
+        ref = self.reference.pop_frame(t_adc) if self.reference is not None else np.zeros(FRAME, np.float32)
         clean = self.aec.process(frame, ref)
         speech = self.vad.is_speech(clean) if self.vad is not None else False
         self._ring.append((now, clean))
@@ -264,6 +323,8 @@ class VoiceSession:
                 and now >= self._pause_t + self.opts.echo_post_pause_s):
             self._post_pause_speech_ms += self.opts.turn.frame_ms
         if self._capture is not None and self.sm.capturing:
+            if speech:
+                self._capture_speech_ms += self.opts.turn.frame_ms
             # (after the endpoint, while an interrupted reply drains, later audio is not this utterance)
             self._capture.append(clean)
             if self._streaming_stt:
@@ -272,14 +333,41 @@ class VoiceSession:
                     self._stream_submit()
         self._handle(self.sm.on_frame(speech, now))
 
-    async def _text_loop(self, read_line: Callable[[], str | None]) -> None:
+    async def _read_line(self, read_line: Callable[[], str | None]) -> str | None:
+        """Read stdin on a DAEMON thread: a blocked read must never keep the process alive
+        after Ctrl-C (the default executor is joined at interpreter exit)."""
         loop = asyncio.get_running_loop()
+        fut: asyncio.Future = loop.create_future()
+
+        def run() -> None:
+            try:
+                r: Any = read_line()
+            except BaseException as e:  # noqa: BLE001
+                r = e
+            if not loop.is_closed():
+                try:
+                    loop.call_soon_threadsafe(lambda: fut.done() or fut.set_result(r))
+                except RuntimeError:
+                    pass
+
+        threading.Thread(target=run, name="ccva-stdin", daemon=True).start()
+        r = await fut
+        if isinstance(r, BaseException):
+            return None
+        return r
+
+    async def _text_loop(self, read_line: Callable[[], str | None]) -> None:
         while True:
             while self.sm.state is not State.LISTENING:
                 if self.sm.state is State.IDLE:
                     return
+                if self._confirm is not None and not self._confirm.done():
+                    ans = await self._read_line(read_line)
+                    if self._confirm is not None and not self._confirm.done():
+                        self._confirm.set_result(bool(ans) and is_confirmation(ans or ""))
+                    continue
                 await asyncio.sleep(0.02)
-            line = await loop.run_in_executor(None, read_line)
+            line = await self._read_line(read_line)
             if line is None or not line.strip():
                 self.request_stop("eof")
                 return
@@ -294,6 +382,7 @@ class VoiceSession:
     def _handle(self, actions: list[Action]) -> None:
         for a in actions:
             if isinstance(a, UtteranceStarted):
+                self._capture_speech_ms = 0.0
                 self._capture = [f for (t, f) in self._ring if t >= a.start_time - self.opts.preroll_ms / 1000.0 - 0.005]
                 if self._streaming_stt:
                     self._stt_pool.submit(self.stt.begin)
@@ -333,7 +422,13 @@ class VoiceSession:
                     self.latency.mark("speech_end", self._barge_end_t)
                     self.latency.mark("stt_done")
                     self._barge_end_t = None
-                self._start_reply(a.text)
+                self._send_or_command(a.text)
+            elif isinstance(a, Cancelled):
+                self._event("cancelled")
+                self.dbg("cancelled")
+                self._carry = ""
+                self._say("  [stopped]")
+                self._enqueue_speech("Okay, stopped.", self._gen, status=True)
             elif isinstance(a, PausePlayback):
                 self._event("barge_check")
                 # acoustic echo check only makes sense if Claude was actually audible when we paused
@@ -350,7 +445,8 @@ class VoiceSession:
                 self._stop_playback()
             elif isinstance(a, InterruptBrain):
                 self._event("interrupt")
-                self._interrupt_brain()
+                self.dbg("interrupt_sent", carry_ok=a.carry_ok, reply_active=self._reply_active)
+                self._interrupt_brain(a.carry_ok)
             elif isinstance(a, EndSession):
                 if not self.result.reason:
                     self.result.reason = a.reason
@@ -403,7 +499,9 @@ class VoiceSession:
             m = self.echo.check(text, now)
             barge = self.sm.state is State.BARGE_CHECK and self._pause_t is not None
             # the "speaker went quiet with the pause" signal: own voice stops when playback pauses
-            stopped = barge and self._post_pause_speech_ms < self.opts.echo_post_pause_min_speech_ms
+            # ("Stop, ..." is the user even if it was short: Claude never says that to itself)
+            stopped = (barge and self._post_pause_speech_ms < self.opts.echo_post_pause_min_speech_ms
+                       and not starts_with_interrupt_word(text))
             # AEC off: the speaker is heard raw and mid-playback STT fragments are too garbled for
             # text matching ("D. fire wolfer" for "privacy firewall"), so the acoustic signal alone decides
             weak = 0.0 if isinstance(self.aec, NullEchoCanceller) else self.opts.echo_weak_threshold
@@ -411,8 +509,27 @@ class VoiceSession:
                 reject = "echo"
                 self._event("echo", f"{text.strip()!r} score={m.score:.2f}"
                             + (f" post_pause_speech={self._post_pause_speech_ms:.0f}ms" if barge else ""))
+        audible = self._pause_t is not None or self.echo.in_tail(now)
         if self.sm.state is State.BARGE_CHECK:
             self._pause_t = None
+        if (reject is None and in_check and gate is None and self._no_aec and audible and text.strip()
+                and not starts_with_interrupt_word(text) and not is_end_phrase(text, self.opts.turn.end_phrases)
+                and (self._confirm is None or self._confirm.done()) and self._pending_slash is None):
+            # CT-01: no AEC and Claude was audible: only "stop, ..." style barge-ins interrupt
+            reject = "no_interrupt_word"
+        if reject is None and self._confirm is not None and not self._confirm.done() and text.strip():
+            # a pending "yes, do it" question takes the answer; nothing reaches Claude as a turn
+            yes, no = is_confirmation(text), is_denial(text)
+            if yes or no:
+                self._confirm.set_result(yes)
+                self._say(f"  [{'confirmed' if yes else 'denied'}: {text.strip()!r}]")
+                reject = "confirmation"
+        if (not text.strip() and self.sm.state is State.THINKING
+                and self._capture_speech_ms >= self.opts.stt_no_text_min_speech_ms):
+            # CT-02: never drop a real utterance silently
+            self._say("  [stt: no text]")
+            self._event("stt_no_text", f"{self._capture_speech_ms:.0f}ms")
+            self._enqueue_speech("Sorry, I didn't catch that.", self._gen, status=True)
         acts = self.sm.on_transcript(text, now, reject=reject)
         t = text.strip()
         rej = next((a for a in acts if isinstance(a, UtteranceDiscarded)), None)
@@ -436,15 +553,17 @@ class VoiceSession:
         if self.audio is not None:
             self.audio.playback.clear()
 
-    def _interrupt_brain(self) -> None:
-        if self._reply_active and not self._reply_audio and self._last_sent:
+    def _interrupt_brain(self, carry_ok: bool = True) -> None:
+        if not carry_ok:
+            self._carry = ""
+        if carry_ok and self._reply_active and not self._reply_audio and self._last_sent:
             # Barge-in before any reply audio: most likely the endpoint fired during a pause and
             # the user is still talking. Prefix the next utterance with what they already said.
             self._carry = (self._carry + " " + self._last_sent).strip()
         if self._reply_active:
             self._pending_interrupt = True
-            asyncio.ensure_future(self.brain.interrupt())
-            asyncio.ensure_future(self._drain_watchdog(self._reply_task))
+            self._spawn(self._interrupt_and_log())
+            self._spawn(self._drain_watchdog(self._reply_task))
         else:
             # Nothing streaming (e.g. barge-in while STT was running): drained already.
             self._utt_id += 1  # drop any in-flight transcript
@@ -459,8 +578,14 @@ class VoiceSession:
             return
         except asyncio.TimeoutError:
             pass
-        except Exception:
+        except BaseException:
+            # the reply task died: it may not have released the state machine
+            if self.sm.state is State.INTERRUPTING:
+                self._reply_active = False
+                self._pending_interrupt = False
+                self._handle(self.sm.on_drain_complete(self.clock()))
             return
+        self.dbg("drain_watchdog_fired", **self._debug_state())
         self._say("[claude-talk] interrupted turn did not finish; reconnecting to the session")
         task.cancel()
         try:
@@ -473,8 +598,9 @@ class VoiceSession:
             await self.brain.reset()
         except Exception as e:
             self._say(f"[brain reset failed] {type(e).__name__}: {e}")
-        self.latency.finish_turn()
-        self._handle(self.sm.on_drain_complete(self.clock()))
+        finally:
+            self.latency.finish_turn()
+            self._handle(self.sm.on_drain_complete(self.clock()))
 
     def _on_playback_start(self) -> None:
         self._reply_audio = True
@@ -482,16 +608,193 @@ class VoiceSession:
             self.latency.mark("first_audio_out")
         self._handle(self.sm.on_playback_started(self.clock()))
 
+    # ------------------------------------------------------------------ background helpers
+    def _spawn(self, coro: Any) -> asyncio.Future:
+        """ensure_future whose exception is always reported (never "Task exception was never retrieved")."""
+        t = asyncio.ensure_future(coro)
+        self._bg_tasks.add(t)
+        t.add_done_callback(self._task_done)
+        return t
+
+    def _task_done(self, t: asyncio.Future) -> None:
+        self._bg_tasks.discard(t)
+        if t.cancelled():
+            return
+        e = t.exception()
+        if e is not None:
+            self._say(f"[error] background task failed: {type(e).__name__}: {e}")
+            self.dbg("task_error", error=type(e).__name__)
+
+    async def _interrupt_and_log(self) -> None:
+        t0 = self.clock()
+        try:
+            await self.brain.interrupt()
+        finally:
+            self.dbg("interrupt_returned", ms=round((self.clock() - t0) * 1000, 1))
+
+    def _debug_state(self) -> dict[str, Any]:
+        pb = self.audio.playback if self.audio is not None else None
+        last = getattr(pb, "last_read_t", None) if pb is not None else None
+        return {
+            "state": self.sm.state.name,
+            "reply_active": self._reply_active,
+            "pending_interrupt": self._pending_interrupt,
+            "tts_busy": self._tts_busy,
+            "tts_q": self._tts_q.qsize() if self._tts_q is not None else 0,
+            "playback_queued": pb.queued_samples if pb is not None else 0,
+            "playback_paused": pb.paused if pb is not None else False,
+            "playback_playing": pb.is_playing if pb is not None else False,
+            "last_output_callback_age_s": round(time.monotonic() - last, 3) if last else None,
+            "last_brain_event_age_s": (round(self.clock() - self._last_brain_event_t, 3)
+                                       if self._last_brain_event_t is not None else None),
+            "frames_dropped": self.frames_dropped,
+        }
+
+    async def _monitor(self) -> None:
+        """Turn watchdog (CT-07) and debug heartbeat (CT-08), once per 0.25 s."""
+        hb = 0.0
+        while True:
+            await asyncio.sleep(0.25)
+            now = self.clock()
+            if self.dbg and now - hb >= 1.0:
+                hb = now
+                self.dbg("heartbeat", **self._debug_state())
+            if not self._reply_active or self._pending_interrupt or self._last_brain_event_t is None:
+                continue
+            if self._confirm is not None and not self._confirm.done():
+                self._last_brain_event_t = now  # waiting for the user, not for Claude
+                continue
+            idle = now - self._last_brain_event_t
+            if idle >= self.opts.turn_timeout_s:
+                self.dbg("turn_timeout", **self._debug_state())
+                self._say(f"\n[error] Claude did not respond for {idle:.0f} s; abandoning the turn and reconnecting")
+                await self._abandon_turn()
+            elif idle >= self.opts.thinking_notice_s and not self._turn_notice_given:
+                self._turn_notice_given = True
+                self.dbg("thinking_notice", **self._debug_state())
+                self._say("  [still working; say 'stop' to cancel]")
+                self._enqueue_speech("Still working. Say stop to cancel.", self._gen, status=True)
+
+    async def _abandon_turn(self) -> None:
+        task = self._reply_task
+        self._pending_interrupt = True
+        try:
+            await asyncio.wait_for(self.brain.interrupt(), 3.0)
+        except BaseException:  # noqa: BLE001
+            pass
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except BaseException:  # noqa: BLE001
+                pass
+        self._reply_active = False
+        self._pending_interrupt = False
+        try:
+            await self.brain.reset()
+        except Exception as e:
+            self._say(f"[brain reset failed] {type(e).__name__}: {e}")
+        self.latency.finish_turn()
+        self._recover_state()
+        self._enqueue_speech("Sorry, that took too long. The details are on screen.", self._gen, status=True)
+
+    def _recover_state(self) -> None:
+        """Release the state machine after a turn ended abnormally."""
+        now = self.clock()
+        st = self.sm.state
+        if st is State.INTERRUPTING:
+            self._handle(self.sm.on_drain_complete(now))
+        elif st in (State.THINKING, State.SPEAKING, State.BARGE_CHECK):
+            self._handle(self.sm.on_reply_finished(now))
+
+    # ------------------------------------------------------------------ tool confirmation (CT-13)
+    async def confirm_tool(self, tool_name: str, tool_input: dict[str, Any] | None = None) -> bool:
+        """Ask out loud before a tool changes files or runs a command. True = allow."""
+        if tool_name not in CONFIRM_TOOLS:
+            return True
+        summary = _tool_summary(tool_name, tool_input or {})
+        loop = asyncio.get_running_loop()
+        self._confirm = loop.create_future()
+        self._say(f"\n  [confirm] Claude wants to {summary}. Say 'yes, do it' or 'no'.")
+        self.dbg("confirm_asked", tool=tool_name)
+        # wait until earlier speech has played so the question is heard in order
+        self._enqueue_speech(f"Claude wants to {summary}. Say yes, do it, or no.", self._gen, status=True)
+        try:
+            ok = bool(await asyncio.wait_for(asyncio.shield(self._confirm), self.opts.confirm_timeout_s))
+        except asyncio.TimeoutError:
+            ok = False
+            self._say("  [confirm] no answer; denied")
+        finally:
+            self._confirm = None
+        self._event("confirm", f"{tool_name}={'allow' if ok else 'deny'}")
+        self.dbg("confirm_answer", tool=tool_name, allow=ok)
+        return ok
+
     # ------------------------------------------------------------------ reply
+    def _send_or_command(self, text: str) -> None:
+        """Spoken slash commands: a fixed read-only allow-list runs directly, anything else needs a
+        spoken confirmation (CT/section D). Plain requests go to Claude unchanged."""
+        if self._pending_slash is not None:
+            pend, self._pending_slash = self._pending_slash, None
+            if is_confirmation(text):
+                self._run_command(pend.prompt)
+                return
+            if is_denial(text):
+                self._say("  [command cancelled]")
+                self._enqueue_speech("Okay, not running it.", self._gen, status=True)
+                self._handle(self.sm.on_reply_finished(self.clock()))
+                return
+        m = None
+        if self.opts.spoken_commands:
+            avail = set(getattr(self.brain, "slash_commands", None) or []) or None
+            m = map_spoken_command(text, avail)
+        if m is None:
+            self._start_reply(text)
+            return
+        if m.command is None:
+            self._say(f"  [command unavailable: {m.reason}]")
+            self._enqueue_speech("That command isn't available here.", self._gen, status=True)
+            self._handle(self.sm.on_reply_finished(self.clock()))
+            return
+        if m.needs_confirm:
+            self._pending_slash = m
+            name = m.command.lstrip("/")
+            self._say(f"  [confirm command: {m.command}] say 'yes' to run it")
+            self._enqueue_speech(f"Do you want to run the {name} command? Say yes to run it.", self._gen, status=True)
+            self._handle(self.sm.on_reply_finished(self.clock()))
+            return
+        self._run_command(m.prompt)
+
+    def _run_command(self, prompt: str) -> None:
+        name = prompt.split()[0]
+        self._say(f"  [command: {name}]")
+        self._event("command", name)
+        self.latency.note("command", name)
+        self.dbg("command", name=name)
+        self._start_reply(prompt)
+
     def _start_reply(self, text: str) -> None:
         if self._carry:
             text = f"{self._carry} {text}".strip()
             self._carry = ""
+            self._say("  [merged with previous request]")
+            self._event("merged", text)
         self._last_sent = text
         self._reply_audio = False
         self._reply_active = True
         self._pending_interrupt = False
+        self._turn_notice_given = False
+        self._tool_cue_given = False
+        self._last_brain_event_t = self.clock()
         self._reply_task = asyncio.ensure_future(self._run_reply(text))
+        self._reply_task.add_done_callback(self._reply_done)
+
+    def _reply_done(self, t: asyncio.Future) -> None:
+        if t.cancelled():
+            return
+        e = t.exception()
+        if e is not None:  # _run_reply already recovers; this is a last-resort report
+            self._say(f"[error] reply task failed: {type(e).__name__}: {e}")
 
     def _enqueue_speech(self, text: str, gen: int, status: bool = False) -> bool:
         t = clean_spoken(text)
@@ -509,10 +812,29 @@ class VoiceSession:
         self._event("spoken", t)
         if self.latency.current is not None:
             self.latency.current.info.setdefault("spoken", []).append(t)
-        self._tts_q.put_nowait((gen, t))
+        if self._tts_q is not None:
+            self._tts_q.put_nowait((gen, t))
         return True
 
     async def _run_reply(self, text: str) -> None:
+        """CT-07: whatever fails after the stream, the state machine is always released."""
+        try:
+            await self._run_reply_inner(text)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            self._reply_active = False
+            self._pending_interrupt = False
+            self._say(f"\n[error] {type(e).__name__}: {e}")
+            self._event("error", f"{type(e).__name__}: {e}")
+            self.dbg("reply_error", error=type(e).__name__)
+            try:
+                self.latency.finish_turn()
+            except Exception:
+                pass
+            self._recover_state()
+
+    async def _run_reply_inner(self, text: str) -> None:
         gen = self._gen
         turn = self.latency.current
         parser = SpokenTagParser()
@@ -534,8 +856,12 @@ class VoiceSession:
         self._event("send", text)
         async with self._brain_lock:
             self.latency.mark("brain_send")
+            self.dbg("brain_send")
             try:
                 async for ev in self.brain.send(text):
+                    self._last_brain_event_t = self.clock()
+                    if self.dbg:
+                        self.dbg("brain_event", type=type(ev).__name__)
                     if isinstance(ev, TurnDone):
                         done = ev
                         break
@@ -552,9 +878,18 @@ class VoiceSession:
                         self._event("tool", ev.name)
                         if line:
                             self._enqueue_speech(line, gen, status=True)
+                        elif (self.opts.tool_cue and not self._tool_cue_given and not busy
+                              and not self._turn_spoken):
+                            # CT-12: a short audible cue instead of 7-9 s of dead air on tool turns
+                            self._tool_cue_given = True
+                            self._enqueue_speech("On it.", gen, status=True)
             except Exception as e:
                 done = TurnDone(self.brain.session_id, "error", self._pending_interrupt, True, f"{type(e).__name__}: {e}")
-        self.latency.note("reply", parser.raw_text)
+        if self.dbg:
+            self.dbg("turn_done", subtype=done.subtype if done else None,
+                     interrupted=bool(done and done.interrupted))
+        if self.opts.log_content:
+            self.latency.note("reply", parser.raw_text)
         interrupted = self._pending_interrupt or (done is not None and done.interrupted)
         if done is not None and done.session_id:
             self.result.session_id = done.session_id
@@ -594,13 +929,7 @@ class VoiceSession:
                     sp = SentenceSplitter(self.opts.max_sentence_chars)
                     for s in sp.feed(spoken) + sp.flush():
                         self._enqueue_speech(s, gen)
-        # wait for queued speech to be synthesized and played out
-        while gen == self._gen and (not self._tts_q.empty() or self._tts_busy or
-                                    (self.audio is not None and self.audio.playback.is_playing)):
-            self.echo.note_playback(self.clock())  # echo tail counts from the end of playback
-            await asyncio.sleep(0.01)
-        if self._turn_spoken:
-            self.echo.note_playback(self.clock())
+        await self._wait_playout(gen)
         if gen != self._gen:
             # barge-in during playout (brain already finished): still log this turn's latency
             if turn is not None:
@@ -613,6 +942,25 @@ class VoiceSession:
         self._replies_finished += 1
         self._handle(self.sm.on_reply_finished(self.clock()))
 
+    async def _wait_playout(self, gen: int) -> None:
+        """Wait for queued speech to be synthesized and played out. CT-08 playout watchdog: if the
+        output callback stops (device switch, CoreAudio stall) while audio is queued, give up."""
+        assert self._tts_q is not None
+        pb = self.audio.playback if self.audio is not None else None
+        while gen == self._gen and (not self._tts_q.empty() or self._tts_busy or (pb is not None and pb.is_playing)):
+            now = self.clock()
+            self.echo.note_playback(now)  # echo tail counts from the end of playback
+            last = getattr(pb, "last_read_t", None) if pb is not None else None
+            if (pb is not None and pb.is_playing and not pb.paused and not self._tts_busy and last is not None
+                    and time.monotonic() - last >= self.opts.playout_stall_s):
+                self.dbg("playout_stalled", **self._debug_state())
+                self._say("  [audio output stalled; skipping the rest of the reply audio]")
+                pb.clear()
+                break
+            await asyncio.sleep(0.01)
+        if self._turn_spoken:
+            self.echo.note_playback(self.clock())
+
     async def _tts_worker(self) -> None:
         loop = asyncio.get_running_loop()
         assert self._tts_q is not None
@@ -622,14 +970,18 @@ class VoiceSession:
                 continue
             self._tts_busy = True
             first = [True]
+            pbgen = getattr(self.audio.playback, "generation", None)
 
-            def on_chunk(samples: np.ndarray, gen=gen, first=first) -> bool:
+            def on_chunk(samples: np.ndarray, gen: int = gen, first: list[bool] = first,
+                         pbgen: int | None = pbgen) -> bool:
                 if gen != self._gen:
                     return False
                 if first[0]:
                     first[0] = False
                     loop.call_soon_threadsafe(self.latency.mark, "tts_first_chunk")
-                self.audio.playback.write(samples)
+                # CT-20: the buffer re-checks the generation under its lock (a clear() between
+                # the check above and this write must drop the chunk)
+                self._pb_write(samples, pbgen)
                 return True
 
             try:
@@ -638,6 +990,26 @@ class VoiceSession:
                 self._say(f"[tts error] {type(e).__name__}: {e}")
             finally:
                 self._tts_busy = False
+
+    def _pb_write(self, samples: np.ndarray, pbgen: int | None) -> None:
+        assert self.audio is not None
+        pb = self.audio.playback
+        if pbgen is not None:
+            pb.write(samples, gen=pbgen)  # dropped under the buffer lock if a clear() happened since
+        else:
+            pb.write(samples)
+
+
+def _tool_summary(name: str, inp: dict[str, Any]) -> str:
+    """One short speakable line: no paths, no command text (those are on screen)."""
+    if name == "Bash":
+        return "run a shell command"
+    if name in ("Write",):
+        return "create or overwrite a file"
+    if name in ("Edit", "MultiEdit", "NotebookEdit"):
+        return "edit a file"
+    return f"use the {name} tool"
+
 
 
 def _norm_sentence(s: str) -> str:

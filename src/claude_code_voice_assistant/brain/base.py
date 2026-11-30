@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import abc
-from collections.abc import AsyncIterator
+import json
+import os
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Union
+from typing import Any, Union
 
 
 @dataclass(frozen=True)
@@ -43,6 +45,15 @@ class BrainOptions:
     system_prompt_append: str = ""
     claude_cli: str = "claude"
     max_turns: int | None = None
+    # Load .claude/settings{,.local}.json from the project (hooks, permissions). Off by default:
+    # a cloned repo's hooks would otherwise run shell commands even in plan mode (CT-04).
+    project_settings: bool = False
+    # Optional Agent SDK permission callback (SdkBrain only).
+    can_use_tool: Any = None
+    # Ask before mutating tools run (SdkBrain only; implemented as a PreToolUse hook, so it also
+    # fires for Edit/Write that acceptEdits would auto-approve). Return True to allow.
+    # CliBrain does not support it (no in-process hook channel); callers must refuse or warn.
+    pre_tool_confirm: Callable[[str, dict[str, Any]], Awaitable[bool]] | None = None
 
 
 class Brain(abc.ABC):
@@ -54,6 +65,7 @@ class Brain(abc.ABC):
     """
 
     session_id: str | None = None
+    slash_commands: list[str] = []  # instances rebind; never mutated in place
 
     @abc.abstractmethod
     async def connect(self) -> None: ...
@@ -74,3 +86,40 @@ class Brain(abc.ABC):
         except Exception:
             pass
         await self.connect()
+
+
+PROJECT_SETTINGS_FILES = ("settings.json", "settings.local.json")
+
+
+def find_project_claude_settings(cwd: str | os.PathLike[str] | None) -> dict[str, Any]:
+    """Summarise project-level Claude Code settings that could run code or widen permissions.
+
+    Returns ``{"hooks": [event names], "permissions": bool, "files": [paths found]}``.
+    Unreadable or malformed files are listed in ``files`` but otherwise ignored.
+    """
+    base = os.path.join(os.fspath(cwd) if cwd else os.getcwd(), ".claude")
+    hooks: list[str] = []
+    perms = False
+    files: list[str] = []
+    for name in PROJECT_SETTINGS_FILES:
+        path = os.path.join(base, name)
+        if not os.path.isfile(path):
+            continue
+        files.append(path)
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        h = data.get("hooks")
+        if isinstance(h, dict):
+            for ev, val in h.items():
+                if val and ev not in hooks:
+                    hooks.append(str(ev))
+        p = data.get("permissions")
+        if isinstance(p, dict) and any(p.get(k) for k in ("allow", "deny", "ask", "defaultMode",
+                                                           "additionalDirectories")):
+            perms = True
+    return {"hooks": hooks, "permissions": perms, "files": files}

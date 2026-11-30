@@ -28,51 +28,91 @@ FRAME = 160  # 10 ms at 16 kHz
 
 
 class ReferenceBuffer:
-    """Thread-safe FIFO of 16 kHz far-end samples, popped in 10 ms frames."""
+    """Thread-safe queue of 16 kHz far-end samples, popped in 10 ms frames.
+
+    Two alignment modes:
+
+    * FIFO (default): one reference frame per mic frame, in order. ``clear()`` (barge-in)
+      replaces the queued audio with silence instead of emptying it, so the
+      reference-to-mic offset does not jump.
+    * Time based: when ``push`` gets the DAC time of its first sample and ``pop_frame``
+      gets the ADC time of the mic frame (same clock, e.g. PortAudio stream time), the
+      frame whose DAC time is closest to the ADC time is returned and older frames are
+      discarded (``skipped``). Frames due in the future are kept and silence is returned.
+    """
 
     def __init__(self, offset_ms: float = 0.0, max_seconds: float = 2.0) -> None:
         self._lock = threading.Lock()
         self._q: deque[np.ndarray] = deque()
+        self._ts: deque[float | None] = deque()
         self._partial = np.zeros(0, dtype=np.float32)
-        self._max_frames = int(max_seconds * SR / FRAME)
+        self._partial_t: float | None = None
+        self._max_frames = max(1, int(max_seconds * SR / FRAME))
         self.offset_ms = offset_ms
-        self.dropped = 0
+        self.dropped = 0  # frames dropped because the buffer was full
+        self.skipped = 0  # frames discarded by time alignment (too old)
+        self.starved = 0  # pops that found no frame due
         self._primed = False
 
     def _prime(self) -> None:
         n = int(round(self.offset_ms * SR / 1000.0))
         if n > 0:
-            self._push_locked(np.zeros(n, dtype=np.float32))
+            self._push_locked(np.zeros(n, dtype=np.float32), None)
         self._primed = True
 
-    def push(self, samples16k: np.ndarray) -> None:
+    def push(self, samples16k: np.ndarray, t_dac: float | None = None) -> None:
+        """Append far-end samples; ``t_dac`` is when their first sample reaches the speaker."""
         with self._lock:
             if not self._primed:
                 self._prime()
-            self._push_locked(np.asarray(samples16k, dtype=np.float32))
+            self._push_locked(np.asarray(samples16k, dtype=np.float32).reshape(-1), t_dac)
 
-    def _push_locked(self, x: np.ndarray) -> None:
-        buf = np.concatenate([self._partial, x]) if len(self._partial) else x
+    def _push_locked(self, x: np.ndarray, t_dac: float | None) -> None:
+        npart = len(self._partial)
+        t0 = (self._partial_t if npart else None) if t_dac is None else t_dac - npart / SR
+        buf = np.concatenate([self._partial, x]) if npart else x
         n = len(buf) // FRAME
         for i in range(n):
             self._q.append(buf[i * FRAME : (i + 1) * FRAME].copy())
+            self._ts.append(None if t0 is None else t0 + i * FRAME / SR)
         self._partial = buf[n * FRAME :].copy()
+        self._partial_t = None if t0 is None else t0 + n * FRAME / SR
         while len(self._q) > self._max_frames:
             self._q.popleft()
+            self._ts.popleft()
             self.dropped += 1
 
-    def pop_frame(self) -> np.ndarray:
-        """Next 10 ms reference frame, or silence if the far end is idle."""
+    def pop_frame(self, t_adc: float | None = None) -> np.ndarray:
+        """Reference frame for a mic frame (captured at ``t_adc`` if known), or silence."""
         with self._lock:
+            if t_adc is not None and self._ts and self._ts[0] is not None:
+                q, ts = self._q, self._ts
+                while len(q) > 1 and ts[1] is not None and abs(ts[1] - t_adc) <= abs(ts[0] - t_adc):
+                    q.popleft()
+                    ts.popleft()
+                    self.skipped += 1
+                if ts[0] - t_adc > FRAME / SR / 2:  # nothing due yet
+                    self.starved += 1
+                    return np.zeros(FRAME, dtype=np.float32)
+                ts.popleft()
+                return q.popleft()
             if self._q:
+                self._ts.popleft()
                 return self._q.popleft()
+            self.starved += 1
         return np.zeros(FRAME, dtype=np.float32)
 
     def clear(self) -> None:
+        """Silence everything queued (barge-in) while keeping the alignment (length and timestamps)."""
         with self._lock:
-            self._q.clear()
-            self._partial = np.zeros(0, dtype=np.float32)
-            self._primed = False
+            for i in range(len(self._q)):
+                self._q[i] = np.zeros(FRAME, dtype=np.float32)
+            self._partial = np.zeros(len(self._partial), dtype=np.float32)
+
+    @property
+    def has_timestamps(self) -> bool:
+        with self._lock:
+            return bool(self._ts) and self._ts[-1] is not None
 
     def __len__(self) -> int:
         with self._lock:

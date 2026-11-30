@@ -31,6 +31,9 @@ class FakeBrain(Brain):
         self.connected = False
         self._interrupt = asyncio.Event()
         self.log: list[str] = []
+        # like the SDK PreToolUse hook: awaited before a tool runs; False = denied
+        self.pre_tool_confirm = None
+        self.denied: list[str] = []
 
     async def connect(self) -> None:
         self.connected = True
@@ -47,6 +50,11 @@ class FakeBrain(Brain):
                 break
             if i in tools:
                 yield ToolUse(tools[i], f"tool-{i}")
+                if self.pre_tool_confirm is not None and tools[i] in ("Bash", "Write", "Edit", "MultiEdit"):
+                    ok = await self.pre_tool_confirm(tools[i], {})
+                    self.log.append(f"tool:{tools[i]}:{'allow' if ok else 'deny'}")
+                    if not ok:
+                        self.denied.append(tools[i])
             if self.delay_s:
                 try:
                     await asyncio.wait_for(self._interrupt.wait(), self.delay_s)

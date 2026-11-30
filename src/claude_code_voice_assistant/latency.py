@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -48,10 +49,54 @@ class TurnLatency:
         return head + " ".join(parts)
 
 
+CONTENT_KEYS = frozenset({"transcript", "reply", "spoken"})
+MAX_LOG_BYTES = 5 * 1024 * 1024
+
+
+def append_private(path: Path, line: str, max_bytes: int = MAX_LOG_BYTES) -> None:
+    """Append one line to a private (0600) log, rotating to ``<name>.1`` once it exceeds ``max_bytes``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if path.stat().st_size > max_bytes:
+            os.replace(path, path.with_name(path.name + ".1"))
+    except FileNotFoundError:
+        pass
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        if os.name != "nt":
+            os.fchmod(fd, 0o600)  # an older 0644 file is tightened too
+        os.write(fd, (line + "\n").encode("utf-8"))
+    finally:
+        os.close(fd)
+
+
+class DebugLog:
+    """``--debug-log``: timing/state events only (no transcripts or replies), JSONL, mode 0600."""
+
+    def __init__(self, path: Path | None, clock: Callable[[], float] = time.monotonic) -> None:
+        self.path = path
+        self.clock = clock
+        self.t0 = clock()
+
+    def __bool__(self) -> bool:
+        return self.path is not None
+
+    def __call__(self, event: str, **fields) -> None:
+        if self.path is None:
+            return
+        rec = {"t": round(self.clock() - self.t0, 4), "event": event, **fields}
+        try:
+            append_private(self.path, json.dumps(rec, default=str))
+        except OSError:
+            pass
+
+
 class LatencyTracker:
-    def __init__(self, clock: Callable[[], float] = time.monotonic, log_path: Path | None = None) -> None:
+    def __init__(self, clock: Callable[[], float] = time.monotonic, log_path: Path | None = None,
+                 log_content: bool = False) -> None:
         self.clock = clock
         self.log_path = log_path
+        self.log_content = log_content
         self.turns: list[TurnLatency] = []
         self.current: TurnLatency | None = None
 
@@ -83,11 +128,10 @@ class LatencyTracker:
             return None
         cur.finished = True
         if self.log_path is not None and cur.marks:
-            self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            info = {k: v for k, v in cur.info.items() if self.log_content or k not in CONTENT_KEYS}
             rec = {"turn": cur.turn, "wall_time": time.time(), "breakdown_ms": cur.breakdown_ms(),
-                   "total_ms": cur.total_ms(), **cur.info}
-            with self.log_path.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(rec) + "\n")
+                   "total_ms": cur.total_ms(), **info}
+            append_private(self.log_path, json.dumps(rec))
         if cur is self.current:
             self.current = None
         return cur

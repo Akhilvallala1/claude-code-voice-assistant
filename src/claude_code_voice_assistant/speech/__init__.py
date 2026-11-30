@@ -5,11 +5,11 @@ from __future__ import annotations
 from pathlib import Path
 
 from ..models import ModelManager, find_files
-from .stt import STT, FakeSTT, SherpaStreamingSTT, SherpaSTT
+from .stt import STT, ChunkedSTT, FakeSTT, SherpaStreamingSTT, SherpaSTT
 from .tts import TTS, FakeTTS, SherpaTTS
 from .vad import VAD, EnergyVAD, FakeVAD, ScriptedVAD, SherpaVAD
 
-__all__ = ["STT", "TTS", "VAD", "EnergyVAD", "FakeSTT", "FakeTTS", "FakeVAD", "ScriptedVAD", "SherpaSTT", "SherpaStreamingSTT",
+__all__ = ["STT", "ChunkedSTT", "TTS", "VAD", "EnergyVAD", "FakeSTT", "FakeTTS", "FakeVAD", "ScriptedVAD", "SherpaSTT", "SherpaStreamingSTT",
            "SherpaTTS", "SherpaVAD", "build_engines", "make_stt", "resolve_provider"]
 
 
@@ -53,4 +53,6 @@ def build_engines(cfg, mm: ModelManager | None = None, log=print):
 def make_stt(family: str, files: dict[str, str], provider: str = "cpu", num_threads: int = 2):
     if family == "zipformer-streaming":
         return SherpaStreamingSTT(files, provider=provider, num_threads=num_threads)
-    return SherpaSTT(family, files, provider=provider, num_threads=num_threads)
+    # Offline models fail on long inputs (moonshine returns "" from about 10 s): transcribe in pieces.
+    max_s = 8.0 if family == "moonshine" else 20.0
+    return ChunkedSTT(SherpaSTT(family, files, provider=provider, num_threads=num_threads), max_chunk_s=max_s)

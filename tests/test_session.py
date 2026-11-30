@@ -38,7 +38,7 @@ async def test_text_mode_speaks_only_spoken_tag_sentence_by_sentence(tmp_path):
     res = await asyncio.wait_for(s.run(reader(["find the bug", "goodbye"])), 10)
     assert res.reason == "end_phrase"
     assert brain.sent == ["find the bug"]
-    assert tts.spoken == ["I found the bug.", "It was a typo in the parser."]  # tool status is not spoken by default
+    assert [x for x in tts.spoken if x != "On it."] == ["I found the bug.", "It was a typo in the parser."]  # tool status is not spoken by default
     assert "[tool: Read]" in out.getvalue()
     assert res.session_id == "fake-session-0001"
     text = out.getvalue()
@@ -53,7 +53,7 @@ async def test_text_mode_backup_filter_when_tag_missing(tmp_path):
     audio = NullAudioIO(16000, None, realtime=False)
     s, tts, _ = make_session(brain, audio, max_backup_sentences=2)
     await asyncio.wait_for(s.run(reader(["status?"])), 10)
-    assert tts.spoken == ["Title.", "Changed."]
+    assert tts.spoken == ["Title.", "Changed a file."]  # CT-19: paths become "a file"
 
 
 async def test_text_mode_nothing_speakable(tmp_path):

@@ -162,7 +162,8 @@ async def test_sdk_connect_drops_api_key(monkeypatch):
     await b.connect()
     import os
 
-    assert "ANTHROPIC_API_KEY" not in os.environ
+    assert os.environ["ANTHROPIC_API_KEY"] == "placeholder-not-a-key"  # CT-23: process env untouched
+    assert b.build_options().env["ANTHROPIC_API_KEY"] == ""
 
 
 # ---------------------------------------------------------------- CLI brain

@@ -5,4 +5,9 @@ conversation (local STT/TTS/VAD via sherpa-onnx, Claude Agent SDK brain,
 barge-in with acoustic echo cancellation).
 """
 
-__version__ = "0.1.2"
+try:
+    from importlib.metadata import PackageNotFoundError, version
+
+    __version__ = version("claude-code-voice-assistant")
+except PackageNotFoundError:  # pragma: no cover - running from a source tree without install
+    __version__ = "0.1.2"

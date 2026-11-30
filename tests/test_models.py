@@ -94,7 +94,7 @@ def test_checksum_failure_leaves_nothing(tmp_path):
 
 def test_size_mismatch(tmp_path):
     data = b"x" * 10
-    spec = spec_for("x://m", data, archive=False, dir_name="m.onnx", size=20, sha=False)
+    spec = spec_for("x://m", data, archive=False, dir_name="m.onnx", size=20, sha=True)
     mm = ModelManager(tmp_path, opener=lambda u: FakeResp(data), registry={"m": spec})
     with pytest.raises(ModelError, match="size mismatch"):
         mm.ensure("m", quiet=True)

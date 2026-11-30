@@ -4,10 +4,16 @@ Each turn runs::
 
     claude -p --output-format stream-json --include-partial-messages --verbose \
         [--resume <session_id>] [--continue] --permission-mode <mode> \
+        [--setting-sources user] \
         --append-system-prompt <rules> [--model M] [--allowedTools ...] [--disallowedTools ...] <prompt>
 
-and parses one JSON object per line. Interrupt = terminate the process, then
-drain its stdout until EOF; the turn ends as interrupted.
+and parses one JSON object per line. Interrupt = SIGINT the process group, then
+drain its stdout until EOF; the turn ends as interrupted. An interrupt that lands
+before the process is spawned is remembered by a per-turn token and delivered
+right after spawn. A turn that ends any other way (task cancelled, generator
+closed, ``close()``) never leaves ``claude -p`` running: SIGINT, 2 s grace, kill.
+
+``BrainOptions.pre_tool_confirm`` is not supported here (SDK brain only).
 """
 
 from __future__ import annotations
@@ -89,18 +95,78 @@ class StreamJsonParser:
         return out
 
 
+class _Turn:
+    """Per-turn cancel token; lives from the start of ``send()`` until the turn ends."""
+
+    __slots__ = ("cancelled", "proc")
+
+    def __init__(self) -> None:
+        self.cancelled = False
+        self.proc: asyncio.subprocess.Process | None = None
+
+
+_POSIX = sys.platform != "win32"
+
+
+def _signal_proc(p: asyncio.subprocess.Process, sig: int) -> None:
+    """Send ``sig`` to the process group (POSIX) or the process (Windows)."""
+    if p.returncode is not None:
+        return
+    try:
+        if _POSIX:
+            os.killpg(p.pid, sig)  # start_new_session=True: pgid == pid
+        elif sig == signal.SIGINT:
+            p.terminate()
+        else:
+            p.kill()
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+async def _stop_proc(p: asyncio.subprocess.Process, grace: float) -> None:
+    """SIGINT the group, wait ``grace`` seconds, then SIGKILL the group."""
+    if p.returncode is None:
+        _signal_proc(p, signal.SIGINT)
+        try:
+            await asyncio.wait_for(asyncio.shield(p.wait()), grace)
+        except asyncio.TimeoutError:
+            pass
+    # Kill the group even if the leader exited: tool grandchildren may linger.
+    if _POSIX:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    elif p.returncode is None:
+        try:
+            p.kill()
+        except ProcessLookupError:
+            pass
+    if p.returncode is None:
+        try:
+            await asyncio.wait_for(asyncio.shield(p.wait()), 2.0)
+        except asyncio.TimeoutError:
+            pass
+
+
 class CliBrain(Brain):
     def __init__(self, opts: BrainOptions) -> None:
         self.opts = opts
         self.session_id = opts.resume
-        self._proc: asyncio.subprocess.Process | None = None
-        self._interrupted = False
+        self._turn: _Turn | None = None
         self._first = True
+
+    @property
+    def _proc(self) -> asyncio.subprocess.Process | None:
+        t = self._turn
+        return t.proc if t is not None else None
 
     def build_argv(self, prompt: str) -> list[str]:
         o = self.opts
         argv = [o.claude_cli, "-p", "--output-format", "stream-json", "--include-partial-messages", "--verbose",
                 "--permission-mode", o.permission_mode]
+        if not o.project_settings:
+            argv += ["--setting-sources", "user"]  # no repo-controlled hooks/permissions (CT-04)
         if self.session_id:
             argv += ["--resume", self.session_id]
         elif o.continue_conversation and self._first:
@@ -125,40 +191,45 @@ class CliBrain(Brain):
         env = dict(os.environ)
         env.pop("ANTHROPIC_API_KEY", None)
         argv = self.build_argv(text)
-        self._interrupted = False
+        turn = _Turn()
+        self._turn = turn
         parser = StreamJsonParser()
+        err_task: asyncio.Future[None] | None = None
         try:
-            self._proc = await asyncio.create_subprocess_exec(
-                *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, stdin=asyncio.subprocess.DEVNULL,
-                cwd=self.opts.cwd or None, env=env, limit=16 * 1024 * 1024,
-            )
-        except FileNotFoundError:
-            yield TurnDone(self.session_id, "error", False, True, f"claude CLI not found: {self.opts.claude_cli}")
-            return
-        self._first = False
-        proc = self._proc
-        assert proc.stdout is not None
-        err_chunks: list[bytes] = []
+            try:
+                turn.proc = await asyncio.create_subprocess_exec(
+                    *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                    stdin=asyncio.subprocess.DEVNULL, cwd=self.opts.cwd or None, env=env,
+                    limit=16 * 1024 * 1024, start_new_session=_POSIX,
+                )
+            except FileNotFoundError:
+                yield TurnDone(self.session_id, "error", False, True, f"claude CLI not found: {self.opts.claude_cli}")
+                return
+            self._first = False
+            proc = turn.proc
+            if turn.cancelled:  # interrupt arrived while spawning: deliver it now
+                _signal_proc(proc, signal.SIGINT)
+            assert proc.stdout is not None
+            err_chunks: list[bytes] = []
 
-        async def _read_stderr() -> None:
-            if proc.stderr is not None:
-                while True:
-                    b = await proc.stderr.read(65536)
-                    if not b:
-                        break
-                    err_chunks.append(b)
-                    del err_chunks[:-8]
+            async def _read_stderr() -> None:
+                if proc.stderr is not None:
+                    while True:
+                        b = await proc.stderr.read(65536)
+                        if not b:
+                            break
+                        err_chunks.append(b)
+                        del err_chunks[:-8]
 
-        err_task = asyncio.ensure_future(_read_stderr())
-        try:
+            err_task = asyncio.ensure_future(_read_stderr())
             while True:
                 raw = await proc.stdout.readline()
                 if not raw:
                     break
-                for ev in parser.feed_line(raw.decode("utf-8", "replace"), self._interrupted):
+                for ev in parser.feed_line(raw.decode("utf-8", "replace"), turn.cancelled):
                     if isinstance(ev, TurnDone) and ev.session_id:
                         self.session_id = ev.session_id
-                    if self._interrupted and isinstance(ev, (TextDelta, ToolUse)):
+                    if turn.cancelled and isinstance(ev, (TextDelta, ToolUse)):
                         continue  # draining
                     yield ev
             rc = await proc.wait()
@@ -170,32 +241,37 @@ class CliBrain(Brain):
                 except asyncio.TimeoutError:
                     pass
                 stderr = b"".join(err_chunks)
-                if self._interrupted:
+                if turn.cancelled:
                     yield TurnDone(self.session_id, "error_during_execution", True, True, None)
                 else:
                     msg = stderr.decode("utf-8", "replace").strip()[-500:] or f"claude exited with code {rc}"
                     yield TurnDone(self.session_id, "error", False, True, msg)
         finally:
-            if not err_task.done():
+            if err_task is not None and not err_task.done():
                 err_task.cancel()
-            self._proc = None
+            if turn.proc is not None and turn.proc.returncode is None:
+                await _stop_proc(turn.proc, 2.0)
+            elif turn.proc is not None and _POSIX:
+                await _stop_proc(turn.proc, 0.0)  # leader gone: reap any group stragglers
+            if self._turn is turn:
+                self._turn = None
 
     async def interrupt(self) -> None:
-        self._interrupted = True
-        p = self._proc
+        t = self._turn
+        if t is None:
+            return
+        t.cancelled = True
+        p = t.proc
         if p is not None and p.returncode is None:
+            _signal_proc(p, signal.SIGINT)
             try:
-                if sys.platform != "win32":
-                    p.send_signal(signal.SIGINT)
-                else:
-                    p.terminate()
-            except ProcessLookupError:
-                return
-            try:
-                await asyncio.wait_for(p.wait(), 3.0)
+                await asyncio.wait_for(asyncio.shield(p.wait()), 3.0)
             except asyncio.TimeoutError:
-                p.kill()
+                _signal_proc(p, signal.SIGKILL if _POSIX else signal.SIGTERM)
 
     async def close(self) -> None:
-        if self._proc is not None:
-            await self.interrupt()
+        t = self._turn
+        if t is not None:
+            t.cancelled = True
+            if t.proc is not None:
+                await _stop_proc(t.proc, 2.0)

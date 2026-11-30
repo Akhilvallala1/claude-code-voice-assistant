@@ -98,7 +98,24 @@ def partial_ratio(transcript: str, spoken: str) -> float:
     return best
 
 
+def substring_match(transcript: str, spoken: str) -> bool:
+    """True if the transcript is (fuzzily) a contiguous run of the spoken words: a prefix of the
+    sentence with 2+ words, or anywhere inside it with 3+ words ("I looked at the project")."""
+    tw = tokens(transcript)
+    sw = tokens(spoken)
+    if len(tw) < 2 or len(tw) > len(sw):
+        return False
+    for i in range(len(sw) - len(tw) + 1):
+        if i > 0 and len(tw) < 3:
+            break
+        if all(_token_ok(w, {v}) for w, v in zip(tw, sw[i:i + len(tw)], strict=True)):
+            return True
+    return False
+
+
 def echo_score(transcript: str, spoken: str) -> float:
+    if substring_match(transcript, spoken):
+        return 1.0
     tw = tokens(transcript)
     if len(tw) >= 4 and len(set(tw)) <= len(tw) // 2:
         transcript = " ".join(_dedup(tw))  # repetitive hallucination: score its distinct words
@@ -166,7 +183,10 @@ class SpokenEchoGuard:
         texts = self.active_texts(now)
         if not texts or not tokens(transcript):
             return EchoMatch(False, 0.0)
-        cands = texts + [" ".join(texts)]
+        # sentences individually, joined (echo spanning a sentence boundary), and split on
+        # sentence punctuation (prefix of any played sentence)
+        parts = [p for t in texts for p in re.split(r"(?<=[.!?])\s+", t) if p.strip()]
+        cands = list(dict.fromkeys(texts + parts + [" ".join(texts)]))
         best, which = 0.0, ""
         for s in cands:
             sc = echo_score(transcript, s)

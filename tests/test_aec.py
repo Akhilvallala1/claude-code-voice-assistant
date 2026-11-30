@@ -37,8 +37,8 @@ def test_reference_buffer_bounded_and_clear():
     rb = ReferenceBuffer(max_seconds=0.05)
     rb.push(np.ones(FRAME * 10, dtype=np.float32))
     assert len(rb) == 5 and rb.dropped == 5
-    rb.clear()
-    assert len(rb) == 0
+    rb.clear()  # CT-09: clear silences but keeps the alignment (length)
+    assert len(rb) == 5 and not rb.pop_frame().any()
 
 
 def test_playback_pushes_exact_written_samples_to_reference():

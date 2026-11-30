@@ -23,7 +23,7 @@ class ModelSpec:
     family: str  # silero | ten | moonshine | whisper | piper | kokoro
     url: str
     size: int  # exact byte size of the release asset
-    sha256: str | None  # from the GitHub release asset digest when published
+    sha256: str | None  # required; None is refused unless CCVA_ALLOW_UNPINNED=1
     archive: bool  # tar.bz2 (extracted to a directory) vs a single file
     dir_name: str  # extracted top-level directory or file name
     description: str = ""
@@ -35,7 +35,9 @@ def _a(tag: str, name: str) -> str:
 
 
 # Sizes and sha256 digests were read from the GitHub releases API for the
-# asr-models / tts-models tags on 2026-11-28; URLs were checked with HEAD.
+# asr-models / tts-models tags on 2026-11-28; URLs were checked with HEAD. Assets
+# the API publishes no digest for (whisper-*, streaming-zipformer-20m) were
+# downloaded and hashed on 2026-11-30.
 REGISTRY: dict[str, ModelSpec] = {
     s.id: s
     for s in [
@@ -56,17 +58,19 @@ REGISTRY: dict[str, ModelSpec] = {
                   "sherpa-onnx-moonshine-base-en-quantized-2026-02-27",
                   "Moonshine base English, quantized (default STT)"),
         ModelSpec("whisper-tiny-en", "stt", "whisper", _a("asr-models", "sherpa-onnx-whisper-tiny.en.tar.bz2"),
-                  118071777, None, True, "sherpa-onnx-whisper-tiny.en", "Whisper tiny.en (int8 used if present)"),
+                  118071777, "2bd6cf965c8bb3e068ef9fa2191387ee63a9dfa2a4e37582a8109641c20005dd",
+                  True, "sherpa-onnx-whisper-tiny.en", "Whisper tiny.en (int8 used if present)"),
         ModelSpec("whisper-base-en", "stt", "whisper", _a("asr-models", "sherpa-onnx-whisper-base.en.tar.bz2"),
-                  208576005, None, True, "sherpa-onnx-whisper-base.en", "Whisper base.en (int8 used if present)"),
+                  208576005, "475bc7052ce299c007f6d5d5407ba8601f819a2867f6eecee510ed17df581542",
+                  True, "sherpa-onnx-whisper-base.en", "Whisper base.en (int8 used if present)"),
         ModelSpec("streaming-zipformer", "stt", "zipformer-streaming",
                   _a("asr-models", "sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06.tar.bz2"), 57267600,
                   "c8676e5ff9ac2a85296e53ee0fd4d5fb1db6770e7a7647166eeafe349ade6834", True,
                   "sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06",
                   "Streaming zipformer English (Kroko), decodes while you speak"),
         ModelSpec("streaming-zipformer-20m", "stt", "zipformer-streaming",
-                  _a("asr-models", "sherpa-onnx-streaming-zipformer-en-20M-2023-02-17.tar.bz2"), 127887156, None,
-                  True, "sherpa-onnx-streaming-zipformer-en-20M-2023-02-17",
+                  _a("asr-models", "sherpa-onnx-streaming-zipformer-en-20M-2023-02-17.tar.bz2"), 127887156,
+                  "9c559283e8498d3fe95913c79ca1cb454bb26281ac2b102b41306c7d752765d9", True, "sherpa-onnx-streaming-zipformer-en-20M-2023-02-17",
                   "Streaming zipformer English 20M (int8 used), decodes while you speak"),
         ModelSpec("piper-lessac-medium", "tts", "piper",
                   _a("tts-models", "vits-piper-en_US-lessac-medium-int8.tar.bz2"), 20969179,
@@ -138,7 +142,23 @@ def _safe_extract(tar: tarfile.TarFile, dest: Path) -> None:
     if sys.version_info >= (3, 12):
         tar.extractall(dest, filter="data")
     else:  # pragma: no cover - exercised on older pythons in CI
-        tar.extractall(dest)
+        tar.extractall(dest, members=_legacy_members(tar))
+
+
+def _legacy_members(tar: tarfile.TarFile) -> list[tarfile.TarInfo]:
+    """Pre-3.12 stand-in for ``filter="data"``: regular files and dirs only, sane modes."""
+    out: list[tarfile.TarInfo] = []
+    for m in tar.getmembers():
+        name = m.name.replace("\\", "/")
+        if not (m.isreg() or m.isdir()):
+            continue  # symlinks, hard links, devices, fifos
+        if name.startswith("/") or ".." in name.split("/") or os.path.isabs(m.name):
+            continue
+        m.mode = (m.mode | 0o600) & 0o755 if m.isreg() else 0o755
+        m.uid = m.gid = 0
+        m.uname = m.gname = ""
+        out.append(m)
+    return out
 
 
 class ModelManager:
@@ -204,6 +224,9 @@ class ModelManager:
         return self.path(model_id)
 
     def _download(self, spec: ModelSpec, dest: Path, progress: Progress | None) -> None:
+        if not spec.sha256 and os.environ.get("CCVA_ALLOW_UNPINNED") != "1":
+            raise ModelError(f"{spec.id}: no pinned sha256; refusing to download "
+                             "(set CCVA_ALLOW_UNPINNED=1 to override)")
         try:
             resp = self.opener(spec.url)
         except Exception as e:  # network errors

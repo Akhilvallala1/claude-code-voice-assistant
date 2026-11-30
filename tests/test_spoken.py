@@ -135,4 +135,4 @@ def test_strip_links_keep_text():
 
 
 def test_clean_spoken():
-    assert clean_spoken("It's **done** in `x.py`.") == "It's done in."
+    assert clean_spoken("It's **done** in `x.py`.") == "It's done in a file."

@@ -35,6 +35,7 @@ from __future__ import annotations
 import enum
 import re
 import string
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 
@@ -83,7 +84,15 @@ class StopPlayback(Action):
 
 @dataclass(frozen=True)
 class InterruptBrain(Action):
-    pass
+    # False: the barge-in text must not be merged with the request being interrupted
+    # (cancel intent, or a correction that starts with an interrupt word)
+    carry_ok: bool = True
+
+
+@dataclass(frozen=True)
+class Cancelled(Action):
+    """The user said "stop"/"cancel"/...: the reply was interrupted and nothing is sent."""
+    text: str
 
 
 @dataclass(frozen=True)
@@ -116,6 +125,10 @@ class TurnConfig:
     min_words: int = 2  # transcript gate: fewer words than this is not a turn
     onset_gap_ms: float = 300.0  # speech separated by less than this belongs to the same words
     max_onset_lookback_s: float = 1.5
+    # no echo cancellation: hands-free barge-in must start with an interrupt word ("stop, ...")
+    barge_requires_interrupt_word: bool = False
+    # after playout ends, ignore speech onsets for this long (device output latency + room tail)
+    post_playout_holdoff_ms: float = 300.0
 
 
 # Words that alone never make a turn (STT junk on breaths/noise, back-channel sounds).
@@ -131,11 +144,46 @@ WEAK_WORDS = frozenset({
     "cool", "nice", "wow", "really", "bye", "thats", "its", "is",
 })
 # A barge-in (Claude is working or talking) needs 3+ words, or 2+ starting with one of these.
-INTERRUPT_WORDS = frozenset({"stop", "wait", "cancel", "no", "actually", "hold", "pause"})
+INTERRUPT_WORDS = frozenset({"stop", "wait", "cancel", "no", "actually", "hold", "pause", "nevermind", "never",
+                             "enough", "quiet", "shush", "halt"})
+# Cancel intent: a short barge-in that starts with one of these interrupts WITHOUT sending anything.
+CANCEL_STARTS = ("stop", "cancel", "wait", "no", "never mind", "nevermind", "hold on", "hold it", "pause",
+                 "halt", "enough", "quiet", "shush", "be quiet", "forget it")
+CANCEL_MAX_WORDS = 4
+
+
+def _words(text: str) -> list[str]:
+    return normalize_phrase(text.replace("'", "").replace("\u2019", "")).split()
+
+
+def starts_with_interrupt_word(text: str) -> bool:
+    w = _words(text)
+    return bool(w) and (w[0] in INTERRUPT_WORDS or " ".join(w[:2]) in ("never mind", "hold on"))
+
+
+def is_cancel_intent(text: str) -> bool:
+    """"Stop." / "Cancel that" / "No wait" / "Never mind" / "Hold on": a short utterance that only
+    asks Claude to stop. Longer ones ("stop, just tell me how many files") are a new request."""
+    w = _words(text)
+    if not w or len(w) > CANCEL_MAX_WORDS:
+        return False
+    j = " ".join(w)
+    if not any(j == c or j.startswith(c + " ") for c in CANCEL_STARTS):
+        return False
+    rest = j
+    for c in sorted(CANCEL_STARTS, key=len, reverse=True):
+        if rest.startswith(c):
+            rest = rest[len(c):].strip()
+            break
+    filler = {"it", "that", "this", "please", "now", "stop", "wait", "no", "cancel", "talking", "a", "sec",
+              "second", "moment", "minute", "on", "the", "there", "ok", "okay", "thanks", "thank", "you", "just",
+              "dont", "do", "mind", "never", "hold", "right"}
+    return all(x in filler for x in rest.split())
 
 
 def gate_transcript(text: str, end_phrases: tuple[str, ...] | list[str] = (), min_words: int = 2,
-                    barge: bool = False, barge_min_words: int = 3) -> str | None:
+                    barge: bool = False, barge_min_words: int = 3,
+                    require_interrupt_word: bool = False) -> str | None:
     """Decide whether an STT transcript is a real turn.
 
     Returns ``None`` if accepted, otherwise a short rejection reason. Rejects empty,
@@ -150,8 +198,12 @@ def gate_transcript(text: str, end_phrases: tuple[str, ...] | list[str] = (), mi
     if end_phrases and is_end_phrase(text, end_phrases):
         return None
     words = t.split()
+    if barge and is_cancel_intent(text):
+        return None  # one-word "Stop." must work while Claude is thinking or talking
     if all(w in FILLER_WORDS or w in WEAK_WORDS for w in words):
         return "filler"
+    if barge and require_interrupt_word and not starts_with_interrupt_word(text):
+        return "no_interrupt_word"
     if len(words) < min_words:
         return "too_short"
     if barge and len(words) < barge_min_words and words[0] not in INTERRUPT_WORDS:
@@ -213,7 +265,10 @@ class TurnStateMachine:
     # THINKING but STT for the user's utterance has not returned yet (no SendToBrain fired):
     # speech in this window must not start a barge-in, or the pending transcript gets superseded.
     _awaiting_transcript: bool = False
+    _barge_cancel: bool = False  # accepted barge-in was a pure cancel ("stop"): nothing to send
+    _holdoff_until: float | None = None
     history: list[tuple[float, State]] = field(default_factory=list)
+    on_transition: Callable[[State, State, float], None] | None = None  # debug log hook
 
     @property
     def capturing(self) -> bool:
@@ -227,8 +282,10 @@ class TurnStateMachine:
     # ------------------------------------------------------------------ util
     def _go(self, s: State, now: float) -> None:
         if s is not self.state:
-            self.state = s
+            prev, self.state = self.state, s
             self.history.append((now, s))
+            if self.on_transition is not None:
+                self.on_transition(prev, s, now)
 
     def _reset_runs(self) -> None:
         self._speech_run_ms = 0.0
@@ -237,12 +294,14 @@ class TurnStateMachine:
     # ---------------------------------------------------------------- events
     def start(self, now: float) -> list[Action]:
         self._last_activity_t = now
+        self._awaiting_transcript = False
         self._reset_runs()
         self._go(State.LISTENING, now)
         return []
 
     def stop(self, now: float, reason: str = "user") -> list[Action]:
         acts: list[Action] = []
+        self._awaiting_transcript = False
         if self.state in (State.SPEAKING, State.THINKING, State.INTERRUPTING, State.BARGE_CHECK):
             acts += [StopPlayback(), InterruptBrain()]
         self._go(State.IDLE, now)
@@ -276,6 +335,12 @@ class TurnStateMachine:
                 return [EndSession("silence")]
             return []
         if st is State.LISTENING:
+            if self._holdoff_until is not None:
+                if now < self._holdoff_until:
+                    self._speech_run_ms = 0.0  # playout tail / device latency: still our own echo
+                    self._cluster_start_t = None
+                    return []
+                self._holdoff_until = None
             if self._speech_run_ms >= self.cfg.min_speech_ms:
                 return self._begin_utterance(now)
             to = self.cfg.silence_timeout_s
@@ -375,7 +440,8 @@ class TurnStateMachine:
     def _barge_transcript(self, text: str, now: float, reject: str | None = None) -> list[Action]:
         """Phase 2: the candidate's transcript decides between interrupting and resuming."""
         t = text.strip()
-        reason = reject or gate_transcript(t, self.cfg.end_phrases, self.cfg.min_words, barge=True)
+        reason = reject or gate_transcript(t, self.cfg.end_phrases, self.cfg.min_words, barge=True,
+                                           require_interrupt_word=self.cfg.barge_requires_interrupt_word)
         self._utt_start_t = None
         self._barge_ended = False
         self._reset_runs()
@@ -390,11 +456,15 @@ class TurnStateMachine:
         if is_end_phrase(t, self.cfg.end_phrases):
             self._go(State.IDLE, now)
             return [StopPlayback(), InterruptBrain(), EndSession("end_phrase")]
-        self._barge_text = t
         self._drained = False
         self._pending_end = now
         self._go(State.INTERRUPTING, now)
-        return [StopPlayback(), InterruptBrain()]
+        if is_cancel_intent(t):
+            self._barge_text = None
+            self._barge_cancel = True
+            return [StopPlayback(), InterruptBrain(carry_ok=False)]
+        self._barge_text = t
+        return [StopPlayback(), InterruptBrain(carry_ok=not starts_with_interrupt_word(t))]
 
     # -- runtime callbacks -------------------------------------------------
     def submit_text(self, text: str, now: float) -> list[Action]:
@@ -452,6 +522,8 @@ class TurnStateMachine:
         if self.state in (State.SPEAKING, State.THINKING):
             self._reply_audio_t = None
             self._reset_runs()
+            if self.cfg.post_playout_holdoff_ms > 0:
+                self._holdoff_until = now + self.cfg.post_playout_holdoff_ms / 1000.0
             self._go(State.LISTENING, now)
         return []
 
@@ -460,6 +532,14 @@ class TurnStateMachine:
         self._drained = True
         if self.state is not State.INTERRUPTING:
             return []
+        if self._barge_cancel:
+            self._barge_cancel = False
+            self._pending_end = None
+            self._utt_start_t = None
+            self._reply_audio_t = None
+            self._reset_runs()
+            self._go(State.LISTENING, now)
+            return [Cancelled("stop")]
         if self._barge_text is not None:
             text, self._barge_text = self._barge_text, None
             self._pending_end = None

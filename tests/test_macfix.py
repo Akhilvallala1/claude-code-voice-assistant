@@ -42,8 +42,9 @@ async def test_only_last_spoken_tag_is_spoken():
                        "<spoken>Second version.</spoken>"], tools=[(1, "Bash")])
     s, tts, out = _session(FakeBrain([reply]), NullAudioIO(16000, None, realtime=False))
     await asyncio.wait_for(s.run(reader(["list the files"])), 10)
-    assert tts.spoken == ["Second version."]
-    assert s.result.spoken == ["Second version."]
+    # "On it." is the CT-12 audible cue at the first tool use (a status line, not the reply)
+    assert [x for x in tts.spoken if x != "On it."] == ["Second version."]
+    assert [x for x in s.result.spoken if x != "On it."] == ["Second version."]
 
 
 async def test_backup_runs_once_when_no_tag():
@@ -100,6 +101,7 @@ async def test_tool_status_opt_in():
     s, tts, _ = _session(FakeBrain([reply]), NullAudioIO(16000, None, realtime=False), tool_status=True)
     await asyncio.wait_for(s.run(reader(["run the tests"])), 10)
     assert tts.spoken[0] == "Running a command."
+    assert "On it." not in tts.spoken  # the status line replaces the cue
 
 
 def test_cli_tool_status_flags():
@@ -263,8 +265,9 @@ async def test_filler_during_tool_use_does_not_interrupt_tool(tmp_path):
     res = await asyncio.wait_for(s.run(), 30)
     assert brain.sent == ["list the files"] and brain.interrupts == 0
     assert "done" in brain.log
-    assert tts.spoken == ["All done here."]
-    assert res.rejected == [("And?", "filler")]
+    assert [x for x in tts.spoken if x != "On it."] == ["All done here."]
+    # AEC off: 500 ms barge threshold, so a 0.5 s "And?" may not even open a barge-in check
+    assert res.rejected in ([], [("And?", "filler")])
 
 
 async def test_real_barge_in_phrase_interrupts_and_sends(tmp_path):
@@ -272,7 +275,8 @@ async def test_real_barge_in_phrase_interrupts_and_sends(tmp_path):
     brain = FakeBrain([FakeReply(["<spoken>", long, "</spoken>"]), FakeReply(["<spoken>Here they are.</spoken>"])],
                       delay_s=0.01)
     wav = tmp_path / "mic.wav"
-    write_wav(wav, np.concatenate([_z(0.3), _speech(0.6), _z(1.4), _speech(0.8), _z(1.0)]), SR)
+    # AEC off raises the barge threshold to 500 ms (CT-01), so the barge-in needs > 0.5 s of speech
+    write_wav(wav, np.concatenate([_z(0.3), _speech(0.6), _z(1.4), _speech(1.2), _z(1.0)]), SR)
     audio = FileAudioIO(wav, 16000, None, ReferenceBuffer(), realtime=True, trailing_silence_s=6)
     tc = TurnConfig(endpoint_ms=400, barge_in_ms=300, barge_in_grace_ms=300, min_speech_ms=300)
     s, tts, out = _session(brain, audio, FakeSTT(["first question", "stop, list the files"]), turn=tc,

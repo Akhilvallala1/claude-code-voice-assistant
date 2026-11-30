@@ -71,7 +71,7 @@ End of speech to first audio, final defaults, 10 turns (4 cold + 6 warm) on an 8
 | Our overhead (endpoint + STT + TTS + output) | 664 ms | 732 ms |
 | Claude (request to first complete spoken sentence) | 966 ms | 1121 ms |
 
-**The 1.0 to 1.5 s target is missed.** Claude's response time dominates. About 350 ms of our share is the deliberate endpoint wait. Full method, per-model STT/TTS numbers and every tuning experiment: [docs/BENCHMARKS.md](docs/BENCHMARKS.md). Reproduce with `claude-talk bench` and `scripts/e2e_wav.py`.
+**The 1.0 to 1.5 s target is missed.** The 1614 ms above was measured with a 350 ms endpoint; with the current 600 ms default expect about 250 ms more. An independent QA run on a shared 8 vCPU CPU box measured about 2.5 s for a trivial question (haiku) and 7 to 9 s for turns that use tools. Claude's response time dominates. On the first tool use of a turn claude-talk says "On it." so a long tool turn is not silent. Full method, per-model STT/TTS numbers and every tuning experiment: [docs/BENCHMARKS.md](docs/BENCHMARKS.md). Reproduce with `claude-talk bench` and `scripts/e2e_wav.py`.
 
 ## Defaults
 
@@ -87,7 +87,13 @@ Models download on first run into `~/.cache/claude-code-voice-assistant/models` 
 
 ## Configuration and safety
 
-**Permission mode defaults to `plan`, which is read-only.** Claude can read and explain, but not change anything.
+**Permission mode defaults to `plan`.** Claude can read and explain, but its own tools cannot edit files or run commands.
+
+Project settings are **not** loaded by default: claude-talk only uses your user settings (`~/.claude/settings.json`). A cloned repo's `.claude/settings*.json` can define hooks, and Claude Code runs hooks even in plan mode, so loading them means running that repo's shell commands on every spoken prompt. `--project-settings` opts in (only for repos you trust); claude-talk then warns if the project defines hooks, and `claude-talk doctor` lists them.
+
+Outside plan mode, Bash/Write/Edit/MultiEdit need a spoken "yes, do it" first (`--no-confirm-tools` turns that off). `bypassPermissions` from voice also needs `--i-understand-voice-risk`. Saying "stop", "cancel" or "never mind" while Claude works or talks interrupts it and sends nothing.
+
+Logs: `--latency` writes timings only (mode 0600, size-capped). `--log-content` adds transcripts and replies. `--debug-log FILE` writes state and timing events only.
 
 > ⚠️ `acceptEdits` lets Claude **edit files** from voice requests without asking. `bypassPermissions` lets it edit files **and run any command** without asking. Speech recognition can mishear you. Only use these with version control, ideally in a throwaway checkout.
 
