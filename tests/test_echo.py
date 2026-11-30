@@ -66,7 +66,8 @@ Veil is your privacy firewall for computer-use AI agents. It masks every screens
 def test_real_mac_echoes_match(heard, spoken):
     g = SpokenEchoGuard(clock=lambda: 0.0)
     g.record(spoken, 0.0)
-    m = g.check(heard, 2.0)
+    g.note_playback(2.0)  # still audible
+    m = g.check(heard, 2.3)
     assert m.is_echo and m.score >= 0.65
 
 
@@ -77,13 +78,26 @@ def test_real_follow_ups_do_not_match(q):
     assert not g.check(q, 2.0).is_echo, echo_score(q, VEIL)
 
 
-def test_window_expiry_and_tail():
-    g = SpokenEchoGuard(window_s=30.0, echo_tail_s=1.5)
+def test_default_tail_is_700ms():
+    assert SpokenEchoGuard().echo_tail_s == 0.7
+
+
+def test_text_match_after_tail_is_never_echo():
+    """NF-02: after playout + ~700 ms the user may repeat Claude's words; never echo by text."""
+    g = SpokenEchoGuard(window_s=30.0)
     g.record("Yes, that was my own voice echoing back again.", 0.0)
-    g.note_playback(5.0)  # playback ends at 5 s
-    assert g.check("Yes, that was my own.", 6.4).is_echo  # inside the tail
-    assert g.check("Yes, that was my own.", 20.0).is_echo  # inside the 30 s window
-    assert not g.check("Yes, that was my own.", 36.0).is_echo  # 31 s after playback ended
+    g.note_playback(5.0)  # last played frame at 5 s
+    assert g.check("Yes, that was my own.", 5.6).is_echo  # inside the tail
+    assert not g.check("Yes, that was my own.", 6.0).is_echo  # onset 1 s after: the user
+    assert not g.check("Yes, that was my own.", 9.0).is_echo  # +4 s: the user
+    # the onset (not the transcript arrival) decides
+    assert g.check("Yes, that was my own.", 7.0, onset=5.3).is_echo
+    assert not g.check("Yes, that was my own.", 9.5, onset=6.0).is_echo
+    g2 = SpokenEchoGuard()
+    g2.record("Do you want me to run the tests now?", 0.0)
+    g2.note_playback(2.0)
+    assert not g2.check("Yes, run the tests now.", 6.0, onset=3.0).is_echo
+    assert not g2.check("Run the tests now.", 6.0).is_echo
 
 
 def test_tail_keeps_old_text_while_still_playing():
@@ -126,17 +140,17 @@ def _wav_session(tmp_path, brain, stt_texts, segments, end_phrases=("goodbye",))
     return s, tts, out
 
 
-async def test_session_rejects_echo_of_just_spoken_reply(tmp_path):
-    """--headphones + Null AEC: the mic hears the summary; the garbled echo must not reach the brain."""
-    brain = FakeBrain([FakeReply([VEIL_BODY.split("Veil is your")[0], f"<spoken>{VEIL}</spoken>"])], delay_s=0.0)
-    # 1st utterance = user's question; 2nd = echo heard after the reply finished playing
+async def test_late_utterance_matching_reply_is_the_user(tmp_path):
+    """NF-02: speech that starts seconds after the last played frame is the user, even if its
+    words match what Claude just said (the old 30 s text window dropped it as "echo")."""
+    brain = FakeBrain([FakeReply([VEIL_BODY.split("Veil is your")[0], f"<spoken>{VEIL}</spoken>"]),
+                       FakeReply(["<spoken>Yes.</spoken>"])], delay_s=0.0)
     segs = [_z(0.3), _speech(0.6), _z(3.5), _speech(0.8), _z(1.0)]
-    s, tts, out = _wav_session(tmp_path, brain, ["Tell me about this project", "Fail as your privacy."], segs)
+    s, tts, out = _wav_session(tmp_path, brain, ["Tell me about this project", "Veil is your privacy firewall?"],
+                               segs)
     res = await asyncio.wait_for(s.run(), 30)
-    assert brain.sent == ["Tell me about this project"]
-    assert brain.interrupts == 0
-    assert ("Fail as your privacy.", "echo") in res.rejected
-    assert "[ignored: 'Fail as your privacy.' (echo)]" in out.getvalue()
+    assert brain.sent == ["Tell me about this project", "Veil is your privacy firewall?"]
+    assert not [r for _, r in res.rejected if r == "echo"]
 
 
 async def test_echo_during_playback_resumes_without_interrupt(tmp_path):
@@ -171,16 +185,16 @@ async def test_text_mode_follow_up_not_rejected():
 
 
 # ---------------------------------------------------------------- fast echo-loop (no models)
-async def test_fake_echo_loop_sends_nothing(tmp_path):
-    """CI version of scripts/sim_echo.py: after one long reply, 3 echo utterances all get rejected."""
+async def test_long_reply_speaks_only_sanitized_summary(tmp_path):
+    """Only the short <spoken> summary reaches TTS. (The speaker->mic echo loop itself is covered
+    with real playout timing in test_r2_echo_confirm.py::test_loopback_echo_without_user_*:
+    fixed-time "echo" segments in a mic wav start after playout and are, correctly, the user.)"""
     brain = FakeBrain([FakeReply([VEIL_BODY, "<spoken>Veil is your privacy firewall for computer-use AI agents. "
                                   "It masks every screenshot.</spoken>"])])
-    segs = [_z(0.3), _speech(0.6), _z(2.5), _speech(0.7), _z(0.8), _speech(0.7), _z(0.8), _speech(0.7), _z(1.0)]
-    s, tts, out = _wav_session(tmp_path, brain, ["Tell me about this project", "Fail as your privacy.",
-                                                 "It masks every screen shot.", "Veil is your privacy"], segs)
-    res = await asyncio.wait_for(s.run(), 30)
+    segs = [_z(0.3), _speech(0.6), _z(2.5)]
+    s, tts, out = _wav_session(tmp_path, brain, ["Tell me about this project"], segs)
+    await asyncio.wait_for(s.run(), 30)
     assert brain.sent == ["Tell me about this project"]
-    assert [r for _, r in res.rejected] == ["echo", "echo", "echo"]
     for t in tts.spoken:
         assert "|" not in t and "#" not in t and "def " not in t and "over-masking" not in t
     assert len(tts.spoken) <= 3
@@ -259,11 +273,28 @@ def test_headphones_decision():
     msgs: list[str] = []
     assert headphones_aec_decision(False, False, "MacBook Pro Speakers", msgs.append) is True and not msgs
     assert headphones_aec_decision(True, False, "AirPods Pro", msgs.append) is False and not msgs
-    assert headphones_aec_decision(True, False, None, msgs.append) is False and not msgs  # unknown: no warning
     assert headphones_aec_decision(True, False, "MacBook Pro Speakers", msgs.append) is True
-    assert "laptop speakers" in msgs[-1] and "Turning AEC back on" in msgs[-1]
+    assert "laptop speakers" in msgs[-1] and "Keeping echo cancellation on" in msgs[-1]
     assert headphones_aec_decision(True, True, "MacBook Pro Speakers", msgs.append) is False
     assert "--force-headphones" in msgs[-1]
+
+
+@pytest.mark.parametrize("name", ["JBL Flip 5", "USB Audio Device", "Bluetooth Speaker", "Anker SoundCore",
+                                  "HDMI Output", "LG HDR 4K (DisplayPort)", None])
+def test_nf12_external_speakers_get_aec(name):
+    """NF-12: only headphone-like names turn AEC off; USB/Bluetooth/unknown speakers keep it."""
+    msgs: list[str] = []
+    assert headphones_aec_decision(False, False, name, msgs.append) is True and not msgs
+    assert headphones_aec_decision(True, False, name, msgs.append) is True
+    assert "Keeping echo cancellation on" in msgs[-1]
+    assert headphones_aec_decision(True, True, name, msgs.append) is False
+
+
+@pytest.mark.parametrize("name", ["AirPods Pro", "External Headphones", "USB Headset", "Sony WH-1000XM4",
+                                  "Galaxy Buds", "EarPods"])
+def test_nf12_headphones_skip_aec(name):
+    msgs: list[str] = []
+    assert headphones_aec_decision(False, False, name, msgs.append) is False and not msgs
 
 
 def test_cli_force_headphones_flag_and_decision(capsys):
@@ -275,8 +306,8 @@ def test_cli_force_headphones_flag_and_decision(capsys):
     assert cli.live_aec_enabled(cfg2, "MacBook Air Speakers") is True
     assert "laptop speakers" in capsys.readouterr().err
     assert cli.live_aec_enabled(cfg2, "External Headphones") is False
-    assert cli.live_aec_enabled(cfg2, None) is False
     assert capsys.readouterr().err == ""
+    assert cli.live_aec_enabled(cfg2, None) is True  # NF-12: unknown device: keep AEC on
 
 
 def test_garbled_echo_while_playing_uses_lower_threshold():

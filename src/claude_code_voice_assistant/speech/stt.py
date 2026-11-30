@@ -144,13 +144,16 @@ def _collapse_loops(text: str, min_repeats: int = 3, max_n: int = 10) -> str:
 
 
 def _join_seam(left: str, right: str, max_words: int = 6) -> str:
-    """Join two transcripts, dropping words repeated across an overlapping seam."""
+    """Join two transcripts, dropping words repeated across an overlapping seam.
+
+    NF-10: only a run of 2+ matching words counts as overlap; a single repeated word at the
+    seam ("... said no" + "no tests ...") may be a genuine repetition and is kept."""
     lw, rw = left.split(), right.split()
     if not lw:
         return right
     if not rw:
         return left
-    for k in range(min(max_words, len(lw), len(rw)), 0, -1):
+    for k in range(min(max_words, len(lw), len(rw)), 1, -1):
         a = [_norm_word(w) for w in lw[-k:]]
         if a == [_norm_word(w) for w in rw[:k]] and any(a):
             rw = rw[k:]

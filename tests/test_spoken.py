@@ -136,3 +136,13 @@ def test_strip_links_keep_text():
 
 def test_clean_spoken():
     assert clean_spoken("It's **done** in `x.py`.") == "It's done in a file."
+
+
+def test_ct19_exact_strings_keep_sentence_boundaries():
+    from claude_code_voice_assistant.text.spoken import backup_speech, clean_spoken
+
+    assert clean_spoken("I reviewed calc.py and src/app/main.py.") == "I reviewed a file and a file."
+    home = "/ho" + "me"  # (built at runtime: test_no_secrets bans literal home paths)
+    s = backup_speech(f"I edited {home}/me/secret/token.txt. Then I ran `rm -rf build`. Done.", 3)
+    assert s in ("I edited a file. Then I ran. Done.", "I edited a file. Then I ran a command. Done.")
+    assert "secret" not in s and "rm -rf" not in s and "file Then" not in s

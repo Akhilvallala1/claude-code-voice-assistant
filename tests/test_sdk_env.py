@@ -65,13 +65,14 @@ async def test_pre_tool_confirm_hook(answer, decision):
 
     opts = SdkBrain(BrainOptions(pre_tool_confirm=confirm)).build_options()
     (m,) = opts.hooks["PreToolUse"]
-    assert m.matcher == CONFIRM_TOOLS_MATCHER
+    assert m.matcher == CONFIRM_TOOLS_MATCHER is None  # NF-07: every tool goes through the hook
     out = await m.hooks[0]({"hook_event_name": "PreToolUse", "tool_name": "Write",
                             "tool_input": {"file_path": "a"}}, "t1", None)
     hso = out["hookSpecificOutput"]
     assert hso["hookEventName"] == "PreToolUse" and hso["permissionDecision"] == decision
     assert seen == [("Write", {"file_path": "a"})]
     assert SdkBrain(BrainOptions()).build_options().hooks is None
+    assert await m.hooks[0]({"tool_name": "Read", "tool_input": {}}, "t2", None) == {}  # read-only: no opinion
 
 
 async def test_init_slash_commands_captured():
@@ -103,3 +104,26 @@ def test_find_project_claude_settings(tmp_path):
     assert r["hooks"] == ["UserPromptSubmit"] and r["permissions"] is True and len(r["files"]) == 2
     (d / "settings.json").write_text("[1, 2]")
     assert find_project_claude_settings(str(tmp_path))["hooks"] == []
+
+
+def test_nf17_build_options_fails_closed_without_hook():
+    with pytest.raises(RuntimeError):
+        SdkBrain(BrainOptions(permission_mode="acceptEdits", require_confirm=True)).build_options()
+    assert SdkBrain(BrainOptions(permission_mode="plan", require_confirm=True)).build_options().hooks is None
+
+
+async def test_nf17_gate_survives_rebuild_and_denies_unbound():
+    from claude_code_voice_assistant.brain.base import ConfirmGate
+
+    gate = ConfirmGate()
+    b = SdkBrain(BrainOptions(permission_mode="acceptEdits", require_confirm=True, pre_tool_confirm=gate))
+    for _ in range(2):  # options rebuilt (reset/reconnect): hook still there
+        (m,) = b.build_options().hooks["PreToolUse"]
+    out = await m.hooks[0]({"tool_name": "mcp__x__send", "tool_input": {}}, "t", None)
+    assert out["hookSpecificOutput"]["permissionDecision"] == "deny"  # unbound: fail closed
+
+    async def yes(name, tin):
+        return True
+    gate.bind(yes)
+    out = await m.hooks[0]({"tool_name": "WebFetch", "tool_input": {}}, "t", None)
+    assert out["hookSpecificOutput"]["permissionDecision"] == "allow"

@@ -64,6 +64,17 @@ class PlaybackBuffer:
         self.generation = 0
         self.stale_writes = 0
         self.last_read_t: float | None = None
+        # NF-01/NF-02: when samples actually left the buffer for the device. ``clock`` is the
+        # session clock (time.monotonic by default); ``bursts`` holds [start, end] of the most
+        # recent playout intervals in that clock, ``end`` = when the last played sample reaches the DAC.
+        self.clock: Callable[[], float] = time.monotonic
+        self.bursts: deque[list[float]] = deque(maxlen=256)
+        self.last_played_time: float | None = None
+
+    def played_near(self, t: float, tail_s: float, lead_s: float = 0.1) -> bool:
+        """True if real playout overlapped ``t`` or ended less than ``tail_s`` before it."""
+        with self._lock:
+            return any(b[0] - lead_s <= t <= b[1] + tail_s for b in self.bursts)
 
     def write(self, samples: np.ndarray, gen: int | None = None) -> bool:
         """Queue samples. With ``gen``, they are dropped (returns False) if a clear happened since."""
@@ -128,12 +139,14 @@ class PlaybackBuffer:
         with self._lock:
             return self._playing or self._queued > 0
 
-    def read(self, n: int, t_dac: float | None = None) -> np.ndarray:
+    def read(self, n: int, t_dac: float | None = None, lead_s: float = 0.0) -> np.ndarray:
         """Return exactly ``n`` samples for the device (zero padded) and feed the AEC reference.
 
         ``t_dac`` is the time the first sample reaches the DAC (PortAudio stream clock), if known.
+        ``lead_s`` is how far in the future (DAC time minus now) the block will actually play.
         """
         self.last_read_t = time.monotonic()
+        now = self.clock()
         out = np.zeros(n, dtype=np.float32)
         got = 0
         fire_start = fire_idle = False
@@ -155,6 +168,14 @@ class PlaybackBuffer:
                 self._playing = False
                 fire_idle = True
             self.samples_played += got
+            if got:
+                t0 = now + max(0.0, lead_s)
+                t1 = t0 + got / self.sample_rate
+                if fire_start or not self.bursts or t0 - self.bursts[-1][1] > 0.25:
+                    self.bursts.append([t0, t1])
+                else:
+                    self.bursts[-1][1] = t1
+                self.last_played_time = t1
         if self.reference is not None:
             y = self._ref_rs.process(out)
             # the resampler output ends where this block ends
@@ -346,7 +367,9 @@ class SoundDeviceAudioIO:
         def out_cb(outdata, frames, t, status):
             if status:
                 self.status_errors += 1
-            outdata[:, 0] = self.playback.read(frames, _pa_time(t, "outputBufferDacTime"))
+            dac, cur = _pa_time(t, "outputBufferDacTime"), _pa_time(t, "currentTime")
+            lead = dac - cur if dac is not None and cur is not None else 0.0
+            outdata[:, 0] = self.playback.read(frames, dac, lead)
 
         self._out = sd.OutputStream(samplerate=self.playback.sample_rate, channels=1, dtype="float32",
                                     blocksize=self.playback.sample_rate // 100, device=self.output_device,
@@ -476,20 +499,30 @@ def output_device_name(device: str | int | None = None) -> str | None:
         return None
 
 
+_HEADPHONES_RE = re.compile(r"airpods|headphone|headset|earbud|earphone|ear\s*pods|beats|\bbuds\b|"
+                            r"wh-1000|wf-1000|bose\s*qc|in-ear|over-ear", re.I)
+
+
+def is_headphones(name: str | None) -> bool:
+    """True if an output device name looks like headphones / AirPods / a headset."""
+    return bool(name and _HEADPHONES_RE.search(name))
+
+
 def headphones_aec_decision(headphones: bool, force_headphones: bool, output_name: str | None,
                             warn=print) -> bool:
-    """Whether to run AEC. ``--headphones`` turns it off, unless the output looks like the built-in
-    speakers (then the mic hears Claude): AEC is turned back on with a warning, unless
-    ``--force-headphones``. An unknown device name never produces a warning."""
-    if not headphones:
-        return True
-    if not output_name or not is_builtin_speaker(output_name):
-        return False
+    """Whether to run AEC (NF-12). AEC is ON unless the output device name looks like headphones,
+    or ``--force-headphones`` is given. ``--headphones`` alone does not turn it off for laptop,
+    USB or Bluetooth speakers (or an unknown device): it warns and keeps AEC on."""
     if force_headphones:
-        warn(f"warning: --force-headphones: AEC stays off although the output is '{output_name}' "
-             "(laptop speakers); the mic may hear Claude.")
+        if output_name and not is_headphones(output_name):
+            warn(f"warning: --force-headphones: AEC stays off although the output is '{output_name}' "
+                 "(not headphones); the mic may hear Claude.")
         return False
-    warn(f"warning: --headphones disabled echo cancellation, but the output '{output_name}' looks like the "
-         "laptop speakers, so the microphone may hear Claude. Turning AEC back on "
-         "(use --force-headphones to keep it off).")
+    if is_headphones(output_name):
+        return False
+    if headphones:
+        kind = "the laptop speakers" if is_builtin_speaker(output_name) else "speakers, not headphones"
+        shown = f"'{output_name}'" if output_name else "(unknown device)"
+        warn(f"warning: --headphones, but the output {shown} looks like {kind}, so the microphone may hear "
+             "Claude. Keeping echo cancellation on (use --force-headphones to turn AEC off).")
     return True

@@ -10,4 +10,4 @@ try:
 
     __version__ = version("claude-code-voice-assistant")
 except PackageNotFoundError:  # pragma: no cover - running from a source tree without install
-    __version__ = "0.1.2"
+    __version__ = "0.1.3"

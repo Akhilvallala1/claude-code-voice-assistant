@@ -30,7 +30,7 @@ def test_copies_identical():
 
 def test_frontmatter_keys():
     fm = _frontmatter(PKG.read_text())
-    assert set(fm) == {"description", "argument-hint", "allowed-tools"}
+    assert set(fm) == {"description", "allowed-tools"}  # no argument-hint inviting extra flags
     assert all(fm.values())
 
 
@@ -39,7 +39,10 @@ def test_allowed_tools_tight():
     assert "Bash(claude-talk:*)" not in tools
     assert "python -m" not in tools
     rules = [t.strip() for t in tools.split(",")]
-    assert rules == ["Bash(claude-talk talk --cwd:*)", "Bash(claude-talk --version)"]
+    assert rules == ["Bash(claude-talk from-talk --cwd:*)", "Bash(claude-talk --version)"]
+    text = PKG.read_text()
+    assert "$ARGUMENTS" not in text
+    assert "argument-hint" not in text
 
 
 def test_install_line_matches_readme():
@@ -53,8 +56,8 @@ def test_install_line_matches_readme():
 
 def test_launch_and_background_text():
     text = PKG.read_text()
-    assert 'claude-talk talk --cwd "$PWD" --continue $ARGUMENTS' in text
+    assert 'claude-talk from-talk --cwd "$PWD"\n' in text
     assert "run_in_background: true" in text
     assert "foreground" not in text
-    assert "--allow-unsafe-mode-from-talk" in text
+    assert "--allow-unsafe-mode-from-talk" not in text
     assert "/" + "workspace" not in text

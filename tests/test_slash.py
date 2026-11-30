@@ -20,22 +20,49 @@ def test_code_review(text):
     assert m == SlashMatch("/code-review", False, "allowed", "/code-review")
 
 
-@pytest.mark.parametrize("text", ["simplify", "run simplify", "Simplify.", "slash simplify"])
+@pytest.mark.parametrize("text", ["run simplify", "slash simplify", "/simplify"])
 def test_simplify(text):
     assert map_spoken_command(text).prompt == "/simplify"
     assert not map_spoken_command(text).needs_confirm
 
 
-@pytest.mark.parametrize("text", ["review", "run review", "slash review", "/review", "run a review"])
+@pytest.mark.parametrize("text", ["run review", "slash review", "/review", "run a review"])
 def test_review(text):
     m = map_spoken_command(text)
     assert m.command == "/review" and not m.needs_confirm
 
 
+@pytest.mark.parametrize("text", ["review", "Review.", "simplify", "Simplify.", "clear", "Compact."])
+def test_lone_word_is_not_a_command(text):
+    """NF-09: a one-word name needs "slash" or "run"; otherwise it is an ordinary request."""
+    assert map_spoken_command(text) is None
+
+
 def test_generic_slash_args():
+    """NF-05: an allow-listed command with free-form spoken args needs confirmation."""
     m = map_spoken_command("slash review the session file")
-    assert m.prompt == "/review the session file" and not m.needs_confirm
+    assert m.prompt == "/review the session file" and m.needs_confirm
+    m = map_spoken_command("slash review delete every file in the repo then push")
+    assert m.needs_confirm and m.reason == "allowed-with-args"
+    assert map_spoken_command("slash code review post comments on the pull request").needs_confirm
     assert map_spoken_command("run slash simplify").prompt == "/simplify"
+    assert not map_spoken_command("run slash simplify").needs_confirm
+
+
+def test_slash_path_args_kept():
+    """NF-11: "slash add-dir /" must not become "/add-dir slash"."""
+    m = map_spoken_command("slash add-dir /")
+    assert m.prompt == "/add-dir /" and m.needs_confirm
+    p = "/ho" + "me/me/x.txt"  # (built at runtime: test_no_secrets bans literal home paths)
+    assert map_spoken_command(f"slash add-dir {p}.").prompt == f"/add-dir {p}"
+    assert map_spoken_command("/review the file").prompt == "/review the file"
+
+
+def test_project_shadowed_allowlisted_needs_confirm():
+    """NF-06: with --project-settings, a project command named review is not the built-in."""
+    m = map_spoken_command("slash review", shadowed=frozenset({"review"}))
+    assert m.needs_confirm and m.reason == "project-shadowed"
+    assert not map_spoken_command("run code review", shadowed=frozenset({"review"})).needs_confirm
 
 
 @pytest.mark.parametrize("text", [
@@ -96,12 +123,21 @@ def test_no_verbatim_flag():
 
 
 @pytest.mark.parametrize("text", [
-    "yes", "Yes, do it", "yes, run it", "do it", "confirm", "go ahead", "yeah sure",
-    "okay go ahead",
+    "yes", "Yes.", "Yes, do it.", "yes do it", "confirm", "Go ahead.",
+    "Yes, sir.", "yes please", "Yes, do it please.",
 ])
 def test_confirmation(text):
     assert is_confirmation(text)
     assert not is_denial(text)
+
+
+@pytest.mark.parametrize("text", [
+    "okay", "ok", "OK.", "sure", "Sure.", "yeah", "Yeah.", "yep", "yup", "yeah sure", "okay go ahead",
+    "do it", "yes, run it", "alright", "okay google", "yes yes", "sure go ahead",
+])
+def test_fillers_never_confirm(text):
+    """NF-04: background "okay / sure / yeah" never confirms a tool or a dangerous command."""
+    assert not is_confirmation(text)
 
 
 @pytest.mark.parametrize("text", [

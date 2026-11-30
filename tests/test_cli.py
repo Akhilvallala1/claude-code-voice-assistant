@@ -95,3 +95,57 @@ def test_doctor_runs_without_secrets(monkeypatch, capsys):
     cli.main(["doctor"])
     out = capsys.readouterr().out
     assert "SHOULD-NOT-PRINT" not in out and "value not shown" in out
+
+
+# ------------------------------------------------------------------ CT-11 / NF-06: /talk entry point
+def _run_cli(args, env_extra):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    env = dict(os.environ, PYTHONPATH=str(root / "src"), **env_extra)
+    env.pop("ANTHROPIC_API_KEY", None)
+    return subprocess.run([sys.executable, "-m", "claude_code_voice_assistant", *args], capture_output=True,
+                          text=True, env=env, timeout=60)
+
+
+def test_from_talk_parser_accepts_only_cwd():
+    import pytest
+
+    from claude_code_voice_assistant.cli import parse_from_talk
+
+    assert parse_from_talk(["--cwd", "/x y"]) == "/x y"
+    assert parse_from_talk(["--cwd=/p"]) == "/p"
+    for bad in ([], ["--cwd"], ["--cwd", "/p", "--project-settings"], ["--project-settings", "--cwd", "/p"],
+                ["--cwd", "/p", "--no-confirm-tools"], ["--cwd", "--headphones"], ["--cwd", "/p", "--continue"],
+                ["--cwd", "/p", "--permission-mode", "acceptEdits"], ["--cwd=/p", "--fake"]):
+        with pytest.raises(ValueError):
+            parse_from_talk(bad)
+
+
+def test_from_talk_config_is_hardcoded_safe(tmp_path):
+    from claude_code_voice_assistant.cli import check_mode_safety, from_talk_config
+
+    cfg = from_talk_config(str(tmp_path), env={})
+    assert cfg.permission_mode == "plan" and not cfg.project_settings and cfg.confirm_tools
+    assert cfg.continue_session and cfg.cwd == str(tmp_path)
+    assert check_mode_safety(cfg, env={"CLAUDECODE": "1"}) is None
+
+
+def test_cli_from_talk_rejects_extra_flags(tmp_path):
+    for extra in (["--project-settings"], ["--no-confirm-tools"], ["--allow-unsafe-mode-from-talk"],
+                  ["--i-understand-voice-risk"], ["--permission-mode", "bypassPermissions"], ["--fake"]):
+        r = _run_cli(["from-talk", "--cwd", str(tmp_path), *extra], {"CLAUDECODE": "1"})
+        assert r.returncode != 0, extra
+        assert r.stderr.strip().count("\n") == 0 and "from-talk accepts exactly" in r.stderr
+
+
+def test_cli_claudecode_refuses_bypass_flags(tmp_path):
+    for flags in (["--project-settings"], ["--no-confirm-tools"], ["--allow-unsafe-mode-from-talk"],
+                  ["--i-understand-voice-risk"], ["--permission-mode", "acceptEdits"],
+                  ["--permission-mode", "acceptEdits", "--allow-unsafe-mode-from-talk"]):
+        r = _run_cli(["talk", "--text", "--no-config", "--cwd", str(tmp_path), *flags], {"CLAUDECODE": "1"})
+        assert r.returncode != 0, flags
+        assert "refusing" in r.stderr and r.stderr.strip().count("\n") == 0, (flags, r.stderr)

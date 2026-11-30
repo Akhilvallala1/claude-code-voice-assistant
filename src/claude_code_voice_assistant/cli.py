@@ -18,7 +18,7 @@ from . import __version__
 from .config import PERMISSION_MODES, Config, load_config, turn_timing
 from .models import REGISTRY, ModelError, ModelManager, cache_dir
 
-SUBCOMMANDS = ("talk", "models", "devices", "doctor", "install-command", "bench")
+SUBCOMMANDS = ("talk", "from-talk", "models", "devices", "doctor", "install-command", "bench")
 
 ABOUT = """\
 claude-talk: a hands-free, two-way SPOKEN assistant for Claude Code. You talk, Claude Code
@@ -133,8 +133,11 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     p = argparse.ArgumentParser(prog="claude-talk", description=ABOUT,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--version", action="version", version=f"claude-talk {__version__}")
-    sub = p.add_subparsers(dest="command", metavar="{talk,models,devices,doctor,install-command,bench}")
+    sub = p.add_subparsers(dest="command", metavar="{talk,from-talk,models,devices,doctor,install-command,bench}")
     subs: dict[str, argparse.ArgumentParser] = {}
+    ft = sub.add_parser("from-talk", help="the /talk entry: `from-talk --cwd DIR` only; plan mode, fixed safe settings")
+    ft.add_argument("--cwd", required=True)
+    subs["from-talk"] = ft
 
     t = sub.add_parser("talk", help="start a spoken session (default)", description=ABOUT,
                        formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -213,8 +216,52 @@ def config_from_args(ns: argparse.Namespace, env: dict[str, str] | None = None) 
 
 
 # ---------------------------------------------------------------------------
+def parse_from_talk(argv: list[str]) -> str:
+    """``from-talk --cwd DIR`` and nothing else (CT-11/NF-06): the /talk entry point. Claude Code's
+    allowed-tools rule is a prefix match, so THIS parser is the guarantee that no extra flag
+    (--project-settings, --no-confirm-tools, a permission mode, ...) can ride along.
+    Returns DIR or raises ValueError with a one-line reason."""
+    if len(argv) == 1 and argv[0].startswith("--cwd=") and len(argv[0]) > len("--cwd="):
+        return argv[0][len("--cwd="):]
+    if len(argv) == 2 and argv[0] == "--cwd" and argv[1] and not argv[1].startswith("-"):
+        return argv[1]
+    extra = [a for a in argv if a != "--cwd"][1:] if argv[:1] == ["--cwd"] else argv
+    raise ValueError("from-talk accepts exactly `--cwd DIR` and nothing else"
+                     + (f" (refused: {' '.join(extra)[:120]})" if extra else ""))
+
+
+def from_talk_config(cwd: str, env: dict[str, str] | None = None) -> Config:
+    """Hardcoded safe settings for /talk: plan mode, user settings only, tool confirmation on,
+    no bypass acknowledgements, continue the last conversation in ``cwd``."""
+    cfg = load_config({"cwd": cwd, "continue_session": True}, env=env)
+    cfg.permission_mode = "plan"
+    cfg.project_settings = False
+    cfg.confirm_tools = True
+    cfg.allow_unsafe_mode_from_talk = False
+    cfg.i_understand_voice_risk = False
+    cfg.allowed_tools = None
+    cfg.disallowed_tools = None
+    cfg.resume = None
+    cfg.brain = "sdk"
+    cfg.fake = False
+    cfg.text = False
+    cfg.wav = None
+    return cfg
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["from-talk"]:
+        try:
+            cwd = parse_from_talk(argv[1:])
+        except ValueError as e:
+            print(f"claude-talk: error: {e}", file=sys.stderr)
+            return 2
+        try:
+            return cmd_talk(from_talk_config(cwd))
+        except (ValueError, ModelError, AudioSetupError) as e:
+            print(f"claude-talk: error: {e}", file=sys.stderr)
+            return 2
     ns = parse(argv)
     try:
         if ns.command == "talk":
@@ -452,12 +499,15 @@ def build_session(cfg: Config) -> tuple[Any, Any]:
     from .audio.aec import ReferenceBuffer, make_echo_canceller
     from .audio.io import FileAudioIO, NullAudioIO, SoundDeviceAudioIO, output_device_name
     from .brain import BrainOptions, FakeBrain, make_brain
+    from .brain.base import ConfirmGate
     from .prompts import spoken_system_prompt
     from .session import SessionOptions, VoiceSession
     from .speech import EnergyVAD, FakeSTT, FakeTTS, build_engines
     from .turn import TurnConfig
 
     log = (lambda *_a, **_k: None) if cfg.quiet else (lambda m: print(f"[claude-talk] {m}", file=sys.stderr))
+    shadowed: frozenset[str] = frozenset()
+    confirm_on = bool(cfg.confirm_tools) and cfg.permission_mode != "plan" and not cfg.fake
     if cfg.fake:
         brain = FakeBrain(delay_s=0.05)
         vad, stt, tts = EnergyVAD(), FakeSTT(), FakeTTS(16000)
@@ -466,10 +516,16 @@ def build_session(cfg: Config) -> tuple[Any, Any]:
                           allowed_tools=cfg.allowed_tools, disallowed_tools=cfg.disallowed_tools, resume=cfg.resume,
                           continue_conversation=cfg.continue_session,
                           system_prompt_append=spoken_system_prompt(cfg.speak_position), claude_cli=cfg.claude_cli)
+        if confirm_on:
+            # NF-17: the hook exists at construction; the session binds it (unbound = deny)
+            bo.pre_tool_confirm = ConfirmGate()
+            bo.require_confirm = True
         if hasattr(bo, "project_settings"):
             bo.project_settings = bool(cfg.project_settings)
         if cfg.project_settings:
-            from .brain.base import find_project_claude_settings
+            from .brain.base import find_project_claude_settings, project_command_names
+
+            shadowed = project_command_names(cfg.cwd or os.getcwd())
 
             ps = find_project_claude_settings(cfg.cwd or os.getcwd())
             if ps.get("hooks"):
@@ -538,8 +594,8 @@ def build_session(cfg: Config) -> tuple[Any, Any]:
                         show_latency=cfg.latency, latency_log=lat_log, exit_after_reply=cfg.wav is not None,
                         quiet=cfg.quiet, log_content=bool(cfg.log_content),
                         debug_log=Path(cfg.debug_log).expanduser() if cfg.debug_log else None,
-                        confirm_tools=bool(cfg.confirm_tools) and cfg.permission_mode != "plan" and not cfg.fake,
-                        spoken_commands=bool(cfg.spoken_commands))
+                        confirm_tools=confirm_on,
+                        spoken_commands=bool(cfg.spoken_commands), shadowed_commands=shadowed)
     session = VoiceSession(brain, audio, vad, stt, tts, so, aec=aec, reference=reference)
     if cfg.aec_delay_ms is not None and aec is not None:
         aec.set_delay_ms(cfg.aec_delay_ms)
@@ -619,14 +675,24 @@ def _cleanup_temp_dirs() -> None:
 
 
 def check_mode_safety(cfg: Config, env: dict[str, str] | None = None) -> str | None:
-    """CT-11/CT-13: refuse risky permission modes from voice unless explicitly acknowledged."""
+    """CT-11/CT-13/NF-06: refuse risky settings from voice. Inside Claude Code (CLAUDECODE set, the
+    /talk path) every bypass is refused outright, with no override: the parent Claude can append
+    flags through the pre-approved command prefix."""
     env = dict(os.environ if env is None else env)
     pm = cfg.permission_mode
+    if env.get("CLAUDECODE"):
+        banned = [name for name, on in (
+            ("--project-settings", cfg.project_settings),
+            ("--no-confirm-tools", cfg.confirm_tools is False),
+            ("--allow-unsafe-mode-from-talk", cfg.allow_unsafe_mode_from_talk),
+            ("--i-understand-voice-risk", cfg.i_understand_voice_risk),
+            (f"--permission-mode {pm}", pm != "plan"),
+        ) if on]
+        if banned:
+            return (f"claude-talk: refusing {', '.join(banned)} when started from inside Claude Code (/talk); "
+                    "run claude-talk in your own terminal for anything but plan mode with default safety.")
     if cfg.fake:
         return None
-    if pm != "plan" and env.get("CLAUDECODE") and not cfg.allow_unsafe_mode_from_talk:
-        return (f"claude-talk: refusing --permission-mode {pm} when started from inside Claude Code (/talk). "
-                "Plan mode is the only mode /talk may start; pass --allow-unsafe-mode-from-talk if YOU asked for it.")
     if pm == "bypassPermissions" and not cfg.i_understand_voice_risk:
         return ("claude-talk: refusing bypassPermissions from voice: a misheard or echoed phrase could run any "
                 "command. Pass --i-understand-voice-risk to allow it.")

@@ -17,7 +17,7 @@ import numpy as np
 
 from .audio.aec import FRAME, SR, EchoCanceller, NullEchoCanceller, ReferenceBuffer
 from .audio.gain import normalize_gain
-from .brain.base import Brain, TextDelta, ToolUse, TurnDone
+from .brain.base import READ_ONLY_TOOLS, Brain, ConfirmGate, TextDelta, ToolUse, TurnDone
 from .latency import DebugLog, LatencyTracker
 from .speech.stt import STT, StreamingSTT
 from .speech.tts import TTS
@@ -47,8 +47,21 @@ from .turn import (
     starts_with_interrupt_word,
 )
 
-# tools that change files or run commands: spoken confirmation outside plan mode (CT-13)
-CONFIRM_TOOLS = frozenset({"Bash", "Write", "Edit", "MultiEdit", "NotebookEdit"})
+
+@dataclass
+class ConfirmSlot:
+    """One pending spoken confirmation (NF-03/NF-04): bound to one request, never shared."""
+
+    id: int
+    kind: str  # "tool" | "slash"
+    asked_t: float
+    fut: asyncio.Future | None = None
+    slash: SlashMatch | None = None
+    prompt_end: float | None = None  # last played frame of THIS question (None: still playing)
+
+    def answer_ok(self, onset: float) -> bool:
+        """Only speech that started after the question finished playing can answer it."""
+        return self.prompt_end is not None and onset >= self.prompt_end
 
 
 class BrainConnectError(RuntimeError):
@@ -82,7 +95,9 @@ class SessionOptions:
     max_spoken_sentences: int = 3  # hard cap on sentences spoken from one <spoken> tag
     echo_guard: bool = True  # reject transcripts that match Claude's own recent speech
     echo_window_s: float = 30.0
-    echo_tail_s: float = 1.5
+    echo_tail_s: float = 0.7  # onset this long after the last played frame can still be echo
+    # AEC on: echo iff the residual around the onset is this weak relative to the far-end reference
+    aec_echo_ratio: float = 0.15  # converged AEC3 leaves <~0.1; a user talking over Claude is far above
     echo_threshold: float = 0.65
     # barge-in candidate that stops being speech as soon as playback pauses is the speaker itself:
     # echo if it has less than this much speech after the pause (+ echo delay) and a weak text match
@@ -105,12 +120,13 @@ class SessionOptions:
     no_aec_barge_in_ms: float = 500.0
     post_playout_extra_ms: float = 300.0  # LISTENING hold after playout: device latency + this
     stt_no_text_min_speech_ms: float = 1000.0  # empty STT for this much speech: say so
-    thinking_notice_s: float = 90.0  # no brain event for this long: "Still working..."
-    turn_timeout_s: float = 600.0  # no brain event for this long: abandon the turn and reconnect
+    thinking_notice_s: float = 30.0  # no brain event for this long: "Still working..."
+    turn_timeout_s: float = 120.0  # no brain event for this long: abandon the turn and reconnect
     tool_cue: bool = True  # say "On it." at the first tool use of a turn when nothing was spoken
     confirm_tools: bool = False  # outside plan mode: spoken "yes, do it" before Bash/Write/Edit
-    confirm_timeout_s: float = 30.0
+    confirm_timeout_s: float = 20.0  # unanswered confirmation: "Cancelled." and deny
     spoken_commands: bool = True  # "run code review" -> /code-review (fixed allow-list)
+    shadowed_commands: frozenset[str] = frozenset()  # project commands that shadow built-ins: confirm
     debug_log: Path | None = None
     log_content: bool = False  # --log-content: transcripts/replies in the latency log
     max_frame_queue: int = 1000  # 10 s of mic frames; older frames are dropped (counted)
@@ -178,8 +194,15 @@ class VoiceSession:
         self._capture_speech_ms = 0.0
         self._last_brain_event_t: float | None = None
         self._turn_notice_given = False
-        self._confirm: asyncio.Future | None = None
-        self._pending_slash: SlashMatch | None = None
+        self._confirm: asyncio.Future | None = None  # future of the current tool slot (compat)
+        self._slot: ConfirmSlot | None = None
+        self._slot_seq = 0
+        self._confirm_lock = asyncio.Lock()
+        self._expired_t: float | None = None
+        self._cur_onset: float | None = None
+        self._last_onset: float | None = None
+        # AEC on: (time, residual rms, reference rms, vad speech, raw mic rms) per frame
+        self._energy: deque[tuple[float, float, float, bool, float]] = deque(maxlen=3000)
         self._tool_cue_given = False
         self._bg_tasks: set[asyncio.Future] = set()
         self.echo = SpokenEchoGuard(self.opts.echo_window_s, self.opts.echo_tail_s, self.opts.echo_threshold, clock)
@@ -202,13 +225,20 @@ class VoiceSession:
         self._tts_q = asyncio.Queue()
         if self.audio is not None:
             pb = self.audio.playback
+            if hasattr(pb, "clock"):
+                pb.clock = self.clock
             pb.on_start = lambda: self._loop.call_soon_threadsafe(self._on_playback_start)
         if self.opts.confirm_tools:
+            # NF-17: the SDK brain gets a ConfirmGate at construction (cli.build_session); bind it.
+            # Never install the hook after the fact on options that may be rebuilt.
             bo = getattr(self.brain, "opts", None)
-            if bo is not None and hasattr(bo, "pre_tool_confirm"):
-                bo.pre_tool_confirm = self.confirm_tool
+            gate = getattr(bo, "pre_tool_confirm", None) if bo is not None else None
+            if isinstance(gate, ConfirmGate):
+                gate.bind(self.confirm_tool)
+            elif bo is not None and hasattr(bo, "pre_tool_confirm"):
+                raise BrainConnectError(RuntimeError("confirm_tools is on but the brain has no confirm hook"))
             elif hasattr(self.brain, "pre_tool_confirm"):
-                self.brain.pre_tool_confirm = self.confirm_tool
+                self.brain.pre_tool_confirm = self.confirm_tool  # FakeBrain
         try:
             await self.brain.connect()
         except Exception as e:
@@ -321,6 +351,8 @@ class VoiceSession:
         clean = self.aec.process(frame, ref)
         speech = self.vad.is_speech(clean) if self.vad is not None else False
         self._ring.append((now, clean))
+        if not isinstance(self.aec, NullEchoCanceller):
+            self._energy.append((now, _rms(clean), _rms(ref), bool(speech), _rms(frame)))
         if (speech and self._pause_t is not None and self.sm.state is State.BARGE_CHECK
                 and now >= self._pause_t + self.opts.echo_post_pause_s):
             self._post_pause_speech_ms += self.opts.turn.frame_ms
@@ -367,10 +399,11 @@ class VoiceSession:
             while self.sm.state is not State.LISTENING:
                 if self.sm.state is State.IDLE:
                     return
-                if self._confirm is not None and not self._confirm.done():
+                fut = self._confirm
+                if fut is not None and not fut.done():
                     ans = await self._read_line(read_line)
-                    if self._confirm is not None and not self._confirm.done():
-                        self._confirm.set_result(bool(ans) and is_confirmation(ans or ""))
+                    if self._confirm is fut and not fut.done():
+                        fut.set_result(bool(ans) and is_confirmation(ans or ""))
                     continue
                 await asyncio.sleep(0.02)
             line = await self._read_line(read_line)
@@ -379,6 +412,7 @@ class VoiceSession:
                 return
             self.latency.new_turn()
             now = self.clock()
+            self._last_onset = now
             self.latency.mark("speech_end", now)
             self.latency.mark("stt_done", now)
             self.result.transcripts.append(line.strip())
@@ -388,6 +422,7 @@ class VoiceSession:
     def _handle(self, actions: list[Action]) -> None:
         for a in actions:
             if isinstance(a, UtteranceStarted):
+                self._cur_onset = a.start_time
                 self._capture_speech_ms = 0.0
                 self._capture = [f for (t, f) in self._ring if t >= a.start_time - self.opts.preroll_ms / 1000.0 - 0.005]
                 se = self._stream_engine()
@@ -401,13 +436,22 @@ class VoiceSession:
                 if self._streaming_stt:
                     self._stream_submit()
                 self._utt_id += 1
+                cap = self.opts.turn.max_utterance_s
+                if (self._cur_onset is not None and cap > 0
+                        and self.clock() - self._cur_onset >= cap - 2 * self.opts.turn.frame_ms / 1000.0
+                        and self.clock() - a.speech_end < self.opts.turn.endpoint_ms / 1000.0):
+                    # NF-13: cut at the cap while still talking; the rest is not transcribed
+                    secs = int(round(cap))
+                    self._say(f"  [utterance longer than {secs} s: only the first {secs} s were transcribed]")
+                    self._event("utterance_capped", str(secs))
+                    self._enqueue_speech(f"I only caught the first {secs} seconds.", self._gen, status=True)
                 if a.tentative:
                     self._barge_end_t = a.speech_end  # latency turn only if the barge-in is accepted
                 else:
                     self.latency.new_turn()
                     self.latency.mark("speech_end", a.speech_end)
                     self.latency.mark("endpoint")
-                asyncio.ensure_future(self._transcribe(self._utt_id, audio))
+                asyncio.ensure_future(self._transcribe(self._utt_id, audio, self._cur_onset))
             elif isinstance(a, UtteranceDiscarded):
                 se = self._stream_engine()
                 if se is not None:
@@ -453,6 +497,7 @@ class VoiceSession:
                 self._stop_playback()
             elif isinstance(a, InterruptBrain):
                 self._event("interrupt")
+                self._clear_confirm("barge-in")
                 self.dbg("interrupt_sent", carry_ok=a.carry_ok, reply_active=self._reply_active)
                 self._interrupt_brain(a.carry_ok)
             elif isinstance(a, EndSession):
@@ -479,7 +524,30 @@ class VoiceSession:
         except RuntimeError:
             pass  # pool shut down
 
-    async def _transcribe(self, utt_id: int, audio: np.ndarray) -> None:
+    def _audible_at(self, onset: float) -> bool:
+        """Real playout overlapped ``onset`` or ended less than ``echo_tail_s`` before it."""
+        if self.audio is None:
+            return False
+        pb = self.audio.playback
+        f = getattr(pb, "played_near", None)
+        if f is None:
+            return bool(pb.is_playing)
+        return bool(f(onset, self.opts.echo_tail_s))
+
+    def _aec_residual_low(self, onset: float) -> tuple[bool, float]:
+        """AEC on: is the cleaned signal around the onset weak relative to the far-end reference?"""
+        win = [e for e in self._energy if onset - 0.05 <= e[0] <= onset + 1.0]
+        ref = max((e[2] for e in self._energy if onset - 0.5 <= e[0] <= onset + 1.0), default=0.0)
+        if not win or ref < 1e-3:
+            return False, float("inf")  # no far-end signal near the onset: cannot be echo
+        sp = [e for e in win if e[3]] or win
+        res = float(np.sqrt(np.mean([e[1] ** 2 for e in sp])))
+        mic = float(np.sqrt(np.mean([e[4] ** 2 for e in sp])))
+        ratio = res / ref
+        self.dbg("aec_residual", res=round(res, 4), mic=round(mic, 4), ref=round(ref, 4))
+        return ratio < self.opts.aec_echo_ratio, ratio
+
+    async def _transcribe(self, utt_id: int, audio: np.ndarray, onset: float | None = None) -> None:
         loop = asyncio.get_running_loop()
         if self.stt is None or len(audio) < SR // 10:
             text = ""
@@ -506,50 +574,79 @@ class VoiceSession:
             return
         self.latency.mark("stt_done")
         now = self.clock()
+        onset = now if onset is None else onset
+        self._last_onset = onset
         reject = None
         in_check = self.sm.state is State.BARGE_CHECK
         gate = gate_transcript(text, self.opts.turn.end_phrases, self.opts.turn.min_words, barge=in_check)
-        # fillers/noise keep their gate reason; the echo guard decides only for would-be turns
-        if (self.opts.echo_guard and gate is None and text.strip()
+        slot = self._slot
+        yes, no = (is_confirmation(text), is_denial(text)) if text.strip() else (False, False)
+        # an answer to a pending question that started after the question finished playing is
+        # never echo-filtered and never needs an interrupt word (NF-01, NF-08)
+        is_answer = slot is not None and (yes or no) and slot.answer_ok(onset)
+        audible = self._audible_at(onset)
+        # fillers/noise keep their gate reason; the echo guard decides only for would-be turns.
+        # Echo needs BOTH: onset during playout or its short tail, and an acoustic/text match.
+        if (self.opts.echo_guard and gate is None and text.strip() and audible and not is_answer
                 and not is_end_phrase(text, self.opts.turn.end_phrases)):
-            if self._pause_t is not None or self.sm.state is State.SPEAKING or (
-                    self.audio is not None and self.audio.playback.is_playing):
-                self.echo.note_playback(now)  # heard while Claude was (paused mid-)speaking
-            m = self.echo.check(text, now)
             barge = self.sm.state is State.BARGE_CHECK and self._pause_t is not None
-            # the "speaker went quiet with the pause" signal: own voice stops when playback pauses
-            # ("Stop, ..." is the user even if it was short: Claude never says that to itself)
+            # acoustic "speaker went quiet with the pause" signal: own voice stops when playback
+            # pauses, a real user keeps talking ("Stop, ..." is the user even if it was short)
             stopped = (barge and self._post_pause_speech_ms < self.opts.echo_post_pause_min_speech_ms
                        and not starts_with_interrupt_word(text))
-            # AEC off: the speaker is heard raw and mid-playback STT fragments are too garbled for
-            # text matching ("D. fire wolfer" for "privacy firewall"), so the acoustic signal alone decides
-            weak = 0.0 if isinstance(self.aec, NullEchoCanceller) else self.opts.echo_weak_threshold
-            if m.is_echo or (stopped and m.score >= weak):
-                reject = "echo"
-                self._event("echo", f"{text.strip()!r} score={m.score:.2f}"
-                            + (f" post_pause_speech={self._post_pause_speech_ms:.0f}ms" if barge else ""))
-        audible = self._pause_t is not None or self.echo.in_tail(now)
+            if isinstance(self.aec, NullEchoCanceller):
+                self.echo.note_playback(now)
+                m = self.echo.check(text, now, onset=onset, audible=True)
+                if m.is_echo or stopped:
+                    reject = "echo"
+                    self._event("echo", f"{text.strip()!r} score={m.score:.2f}"
+                                + (f" post_pause_speech={self._post_pause_speech_ms:.0f}ms" if barge else ""))
+            else:
+                # AEC on: never text similarity. Echo = a weak AEC residual relative to the far-end
+                # reference at the onset, or (barge-in) speech that stopped when playback paused.
+                low, ratio = self._aec_residual_low(onset)
+                if low or stopped:
+                    reject = "echo"
+                    self._event("echo", f"{text.strip()!r} residual_ratio={ratio:.2f}"
+                                + (f" post_pause_speech={self._post_pause_speech_ms:.0f}ms" if barge else ""))
+        audible_now = self._pause_t is not None or audible
         if self.sm.state is State.BARGE_CHECK:
             self._pause_t = None
-        if (reject is None and in_check and gate is None and self._no_aec and audible and text.strip()
-                and not starts_with_interrupt_word(text) and not is_end_phrase(text, self.opts.turn.end_phrases)
-                and (self._confirm is None or self._confirm.done()) and self._pending_slash is None):
+        if (reject is None and in_check and gate is None and self._no_aec and audible_now and text.strip()
+                and not is_answer and not starts_with_interrupt_word(text)
+                and not is_end_phrase(text, self.opts.turn.end_phrases)):
             # CT-01: no AEC and Claude was audible: only "stop, ..." style barge-ins interrupt
             reject = "no_interrupt_word"
-        if reject is None and self._confirm is not None and not self._confirm.done() and text.strip():
-            # a pending "yes, do it" question takes the answer; nothing reaches Claude as a turn
-            yes, no = is_confirmation(text), is_denial(text)
-            if yes or no:
-                self._confirm.set_result(yes)
+        if reject is None and slot is not None and (yes or no):
+            if not is_answer:
+                reject = "confirmation_early"  # began before the question finished playing
+            elif slot.kind == "tool" and slot.fut is not None and not slot.fut.done():
+                # the pending question takes the answer; nothing reaches Claude as a turn
+                slot.fut.set_result(yes)
                 self._say(f"  [{'confirmed' if yes else 'denied'}: {text.strip()!r}]")
                 reject = "confirmation"
+        if (reject is None and slot is None and yes and self._expired_t is not None
+                and now - self._expired_t < 30.0):
+            self._expired_t = None
+            self._say("  [confirmation expired]")
+            self._enqueue_speech("That request expired. Ask again if you still want it.", self._gen, status=True)
+            reject = "confirmation_expired"
         if (not text.strip() and self.sm.state is State.THINKING
                 and self._capture_speech_ms >= self.opts.stt_no_text_min_speech_ms):
             # CT-02: never drop a real utterance silently
             self._say("  [stt: no text]")
             self._event("stt_no_text", f"{self._capture_speech_ms:.0f}ms")
             self._enqueue_speech("Sorry, I didn't catch that.", self._gen, status=True)
-        acts = self.sm.on_transcript(text, now, reject=reject)
+        slash_answer = reject is None and is_answer and slot is not None and slot.kind == "slash"
+        if slash_answer and self.sm.state is not State.THINKING:
+            reject = "confirmation"  # (only in LISTENING->THINKING can a command start)
+            slash_answer = False
+            if no:
+                self._resolve_slash(False)
+        if slash_answer:
+            acts = self.sm.on_transcript(text, now, gate=False)  # "yes" is a filler word otherwise
+        else:
+            acts = self.sm.on_transcript(text, now, reject=reject)
         t = text.strip()
         rej = next((a for a in acts if isinstance(a, UtteranceDiscarded)), None)
         if rej is not None:
@@ -682,7 +779,7 @@ class VoiceSession:
                 self.dbg("heartbeat", **self._debug_state())
             if not self._reply_active or self._pending_interrupt or self._last_brain_event_t is None:
                 continue
-            if self._confirm is not None and not self._confirm.done():
+            if self._slot is not None and self._slot.kind == "tool":
                 self._last_brain_event_t = now  # waiting for the user, not for Claude
                 continue
             idle = now - self._last_brain_event_t
@@ -729,56 +826,147 @@ class VoiceSession:
             self._handle(self.sm.on_reply_finished(now))
 
     # ------------------------------------------------------------------ tool confirmation (CT-13)
+    def _new_slot(self, kind: str) -> ConfirmSlot:
+        self._slot_seq += 1
+        self._expired_t = None
+        slot = ConfirmSlot(self._slot_seq, kind, self.clock())
+        if self.audio is None:
+            slot.prompt_end = slot.asked_t  # text mode: the question is on screen at once
+        self._slot = slot
+        return slot
+
+    async def _mark_prompt_played(self, slot: ConfirmSlot) -> None:
+        """Set ``slot.prompt_end`` to the last played frame of its question (NF-03)."""
+        if self.audio is None:
+            return  # text mode: prompt_end was set when asked
+        pb = self.audio.playback if self.audio is not None else None
+        gen = self._gen
+        while (self._slot is slot and gen == self._gen and self._tts_q is not None
+               and (not self._tts_q.empty() or self._tts_busy or (pb is not None and pb.is_playing))):
+            await asyncio.sleep(0.01)
+        if self._slot is not slot:
+            return
+        last = getattr(pb, "last_played_time", None) if pb is not None else None
+        end = max(last, slot.asked_t) if isinstance(last, (int, float)) else self.clock()
+        slot.prompt_end = end
+        self.dbg("confirm_prompt_played", id=slot.id)
+
+    def _clear_confirm(self, why: str) -> None:
+        """Barge-in / new turn: drop the pending question (a tool is denied)."""
+        slot = self._slot
+        if slot is None:
+            return
+        self._slot = None
+        if slot.fut is not None and not slot.fut.done():
+            slot.fut.set_result(False)
+        self.dbg("confirm_cleared", id=slot.id, why=why)
+
     async def confirm_tool(self, tool_name: str, tool_input: dict[str, Any] | None = None) -> bool:
-        """Ask out loud before a tool changes files or runs a command. True = allow."""
-        if tool_name not in CONFIRM_TOOLS:
+        """Ask out loud before a tool acts. True = allow. Read-only tools are not asked (NF-07).
+
+        One question at a time (lock), one slot per request: an answer resolves only the slot of
+        the question the user heard, and only if it began after that question finished playing."""
+        if tool_name in READ_ONLY_TOOLS:
             return True
-        summary = _tool_summary(tool_name, tool_input or {})
+        async with self._confirm_lock:
+            return await self._confirm_tool_locked(tool_name, tool_input or {})
+
+    async def _confirm_tool_locked(self, tool_name: str, tool_input: dict[str, Any]) -> bool:
+        summary = _tool_summary(tool_name, tool_input)
         loop = asyncio.get_running_loop()
-        self._confirm = loop.create_future()
+        slot = self._new_slot("tool")
+        fut: asyncio.Future = loop.create_future()
+        slot.fut = fut
+        self._confirm = fut
         self._say(f"\n  [confirm] Claude wants to {summary}. Say 'yes, do it' or 'no'.")
-        self.dbg("confirm_asked", tool=tool_name)
-        # wait until earlier speech has played so the question is heard in order
+        self.dbg("confirm_asked", tool=tool_name, id=slot.id)
         self._enqueue_speech(f"Claude wants to {summary}. Say yes, do it, or no.", self._gen, status=True)
+        saved_barge = self.sm.cfg.barge_in_ms
+        ok = False
         try:
-            ok = bool(await asyncio.wait_for(asyncio.shield(self._confirm), self.opts.confirm_timeout_s))
+            await self._mark_prompt_played(slot)
+            if self._slot is slot and not fut.done():
+                # a short "yes" must be able to start a barge-in candidate while the turn is open
+                self.sm.cfg.barge_in_ms = min(saved_barge, max(self.opts.turn.min_speech_ms, 250.0))
+            ok = bool(await asyncio.wait_for(asyncio.shield(fut), self.opts.confirm_timeout_s))
         except asyncio.TimeoutError:
             ok = False
-            self._say("  [confirm] no answer; denied")
+            self._say("  [confirm] no answer; cancelled")
+            self._expired_t = self.clock()
+            self._enqueue_speech("Cancelled.", self._gen, status=True)
         finally:
-            self._confirm = None
+            self.sm.cfg.barge_in_ms = saved_barge
+            if self._confirm is fut:
+                self._confirm = None
+            if self._slot is slot:
+                self._slot = None
+            if not fut.done():
+                fut.set_result(False)
         self._event("confirm", f"{tool_name}={'allow' if ok else 'deny'}")
-        self.dbg("confirm_answer", tool=tool_name, allow=ok)
+        self.dbg("confirm_answer", tool=tool_name, allow=ok, id=slot.id)
         return ok
+
+    @property
+    def _pending_slash(self) -> SlashMatch | None:
+        s = self._slot
+        return s.slash if s is not None and s.kind == "slash" else None
+
+    def _resolve_slash(self, run: bool) -> None:
+        slot = self._slot
+        if slot is None or slot.slash is None:
+            return
+        self._slot = None
+        if run:
+            self._run_command(slot.slash.prompt)
+        else:
+            self._say("  [command cancelled]")
+            self._enqueue_speech("Okay, not running it.", self._gen, status=True)
+
+    async def _expire_slash(self, slot: ConfirmSlot) -> None:
+        await self._mark_prompt_played(slot)
+        start = slot.prompt_end if slot.prompt_end is not None else self.clock()
+        while self._slot is slot:
+            if self.clock() - start >= self.opts.confirm_timeout_s:
+                self._slot = None
+                self._expired_t = self.clock()
+                self._say("  [command confirmation expired; cancelled]")
+                self._enqueue_speech("Cancelled.", self._gen, status=True)
+                return
+            await asyncio.sleep(0.05)
 
     # ------------------------------------------------------------------ reply
     def _send_or_command(self, text: str) -> None:
         """Spoken slash commands: a fixed read-only allow-list runs directly, anything else needs a
         spoken confirmation (CT/section D). Plain requests go to Claude unchanged."""
-        if self._pending_slash is not None:
-            pend, self._pending_slash = self._pending_slash, None
-            if is_confirmation(text):
-                self._run_command(pend.prompt)
+        slot = self._slot
+        if slot is not None and slot.kind == "slash":
+            onset = self._last_onset if self._last_onset is not None else self.clock()
+            if slot.answer_ok(onset) and is_confirmation(text):
+                self._resolve_slash(True)
                 return
-            if is_denial(text):
-                self._say("  [command cancelled]")
-                self._enqueue_speech("Okay, not running it.", self._gen, status=True)
+            if slot.answer_ok(onset) and is_denial(text):
+                self._resolve_slash(False)
                 self._handle(self.sm.on_reply_finished(self.clock()))
                 return
+            self._clear_confirm("new turn")  # any other turn drops the pending command
+        elif slot is not None and slot.kind == "tool" and is_confirmation(text):
+            pass  # (handled in _transcribe; never a prompt)
         m = None
         if self.opts.spoken_commands:
             avail = set(getattr(self.brain, "slash_commands", None) or []) or None
-            m = map_spoken_command(text, avail)
+            m = map_spoken_command(text, avail, shadowed=self.opts.shadowed_commands)
         if m is None:
             self._start_reply(text)
             return
         if m.command is None:
-            self._say(f"  [command unavailable: {m.reason}]")
-            self._enqueue_speech("That command isn't available here.", self._gen, status=True)
-            self._handle(self.sm.on_reply_finished(self.clock()))
+            # NF-09: never swallow the turn; Claude gets the original words
+            self._say(f"  [command unavailable: {m.reason}; sending your words to Claude]")
+            self._start_reply(text)
             return
         if m.needs_confirm:
-            self._pending_slash = m
+            slot = self._new_slot("slash")
+            slot.slash = m
+            self._spawn(self._expire_slash(slot))
             name = m.command.lstrip("/")
             self._say(f"  [confirm command: {m.command}] say 'yes' to run it")
             self._enqueue_speech(f"Do you want to run the {name} command? Say yes to run it.", self._gen, status=True)
@@ -1031,6 +1219,10 @@ def _tool_summary(name: str, inp: dict[str, Any]) -> str:
         return "edit a file"
     return f"use the {name} tool"
 
+
+
+def _rms(x: np.ndarray) -> float:
+    return float(np.sqrt(np.mean(np.square(x, dtype=np.float64)))) if len(x) else 0.0
 
 
 def _norm_sentence(s: str) -> str:

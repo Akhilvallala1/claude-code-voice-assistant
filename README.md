@@ -29,8 +29,8 @@ You need a working Claude Code login (run `claude` once and log in), or `CLAUDE_
 Say **"goodbye"**, **"end talk"** or **"stop talking"** to finish, or press Ctrl-C.
 
 ```bash
-claude-talk --headphones                 # skip echo cancellation (re-enabled with a warning on built-in speakers)
-claude-talk --headphones --force-headphones  # keep AEC off even on built-in speakers
+claude-talk --headphones                 # headphone VAD timings; AEC is off only if the output looks like headphones
+claude-talk --headphones --force-headphones  # keep AEC off whatever the output device
 claude-talk --resume <session-id>        # talk inside an existing Claude Code session
 claude-talk --continue                   # continue the most recent session in --cwd
 claude-talk install-command [--project]  # installs the /talk slash command
@@ -57,7 +57,7 @@ flowchart LR
 
 Playback is fed back to the echo canceller as a reference. Barge-in is two-phase: if you speak for about 300 ms while Claude is talking or working (500 ms with `--headphones`, after a 1 s grace at the start of each reply), playback **pauses** and your words are transcribed. Only a real request (2+ words, not a filler like "okay", "and?", "so?") stops playback and interrupts Claude. Fillers and noise are ignored and the reply resumes where it paused. The same transcript gate applies to every turn.
 
-Echo guard: whatever Claude says aloud is remembered for 30 s. If the microphone picks it up anyway (laptop speakers, AEC off), the transcript is recognized as Claude's own words and ignored (`[ignored: '...' (echo)]`). Only the short `<spoken>` summary is ever read aloud; tables, code and the long on-screen answer are not.
+Echo guard: a transcript is treated as Claude's own voice only if its speech started while Claude was actually playing or within about 0.7 s after the last played sample, AND (AEC off) it matches what Claude just said, or (AEC on) the echo-cancelled residual is weak relative to the playback / the speech stopped when playback paused. Anything you say later is always yours, even if it repeats Claude's words. AEC is on by default unless the output device looks like headphones/AirPods (USB and Bluetooth speakers get AEC). Only the short `<spoken>` summary is ever read aloud; tables, code and the long on-screen answer are not.
 
 The mic is opened at the device's native rate (often 48 or 44.1 kHz), downmixed to mono and resampled to 16 kHz with an anti-alias filter. Each utterance keeps 400 ms of audio from before speech was detected, and quiet utterances get up to 12 dB of gain before STT. Tool use is shown on screen as `[tool: Bash]`; spoken tool announcements are off unless you pass `--tool-status`. Claude speaks only the last `<spoken>` summary of each turn, once.
 
@@ -80,7 +80,7 @@ End of speech to first audio, final defaults, 10 turns (4 cold + 6 warm) on an 8
 | VAD | Silero VAD, 600 ms endpoint, 400 ms pre-roll | `ten-vad`, `--endpoint-ms` |
 | STT | `moonshine-base-en` (~111 MB) | `moonshine-tiny-en`, `whisper-*`, `streaming-zipformer` (opt-in) |
 | TTS | `piper-lessac-medium` (~21 MB) | `piper-amy-low`, `kokoro-en` (too slow on CPU) |
-| Echo cancel | WebRTC AEC3 (livekit) | `--headphones` to skip |
+| Echo cancel | WebRTC AEC3 (livekit), on unless the output looks like headphones | `--force-headphones` to skip |
 | Barge-in | two-phase: ~300 ms of speech (500 ms with `--headphones`) after a 1 s grace pauses playback; Claude is interrupted only if the words are a real request | `--barge-in-ms`, `--barge-in-grace-ms` |
 
 Models download on first run into `~/.cache/claude-code-voice-assistant/models` (about 135 MB for the defaults).
@@ -91,7 +91,9 @@ Models download on first run into `~/.cache/claude-code-voice-assistant/models` 
 
 Project settings are **not** loaded by default: claude-talk only uses your user settings (`~/.claude/settings.json`). A cloned repo's `.claude/settings*.json` can define hooks, and Claude Code runs hooks even in plan mode, so loading them means running that repo's shell commands on every spoken prompt. `--project-settings` opts in (only for repos you trust); claude-talk then warns if the project defines hooks, and `claude-talk doctor` lists them.
 
-Outside plan mode, Bash/Write/Edit/MultiEdit need a spoken "yes, do it" first (`--no-confirm-tools` turns that off). `bypassPermissions` from voice also needs `--i-understand-voice-risk`. Saying "stop", "cancel" or "never mind" while Claude works or talks interrupts it and sends nothing.
+Outside plan mode, every tool except read-only ones (Read, Grep, Glob, LS, WebSearch) needs a spoken confirmation first: say exactly "yes, do it", "yes", "confirm" or "go ahead" after the question has finished playing ("okay", "sure", "yeah" never confirm). Questions are asked one at a time and expire after 20 s ("Cancelled."). `--no-confirm-tools` turns this off in your own terminal.
+
+`/talk` (inside Claude Code) runs exactly `claude-talk from-talk --cwd "$PWD"`: plan mode, user settings only, confirmation on. `from-talk` accepts no other flag, and when `CLAUDECODE` is set `claude-talk talk` refuses `--project-settings`, `--no-confirm-tools`, `--allow-unsafe-mode-from-talk`, `--i-understand-voice-risk` and any non-plan mode. Run `claude-talk talk ...` in your own terminal for other settings. After upgrading, re-run `claude-talk install-command --force`. `bypassPermissions` from voice also needs `--i-understand-voice-risk`. Saying "stop", "cancel" or "never mind" while Claude works or talks interrupts it and sends nothing.
 
 Logs: `--latency` writes timings only (mode 0600, size-capped). `--log-content` adds transcripts and replies. `--debug-log FILE` writes state and timing events only.
 

@@ -54,7 +54,8 @@ def test_chunked_splits_at_pause_within_last_2s():
 
 
 def test_chunked_falls_back_to_overlapping_windows():
-    inner = RecordingSTT(["a b c the cat", "the cat sat down", "down here"])
+    # NF-10: only 2+ word runs are treated as seam overlap (a single word may be a real repeat)
+    inner = RecordingSTT(["a b c the cat", "the cat sat down", "sat down here"])
     c = ChunkedSTT(inner, max_chunk_s=8.0, overlap_s=0.5)
     x = _speech(20.0)  # no pause anywhere
     out = c.transcribe(x)
@@ -72,7 +73,9 @@ def test_chunked_every_piece_is_capped(seconds):
 
 
 def test_join_seam():
-    assert _join_seam("open the session", "Session file please") == "open the session file please"
+    assert _join_seam("open the session", "The session file please") == "open the session file please"
+    # NF-10: a single repeated word at the seam is a real repetition, not overlap
+    assert _join_seam("and then he said no", "no tests were run") == "and then he said no no tests were run"
     assert _join_seam("", "x") == "x" and _join_seam("x", "") == "x"
     assert _join_seam("a b", "c d") == "a b c d"
 

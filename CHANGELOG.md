@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.3 (unreleased)
+
+QA round 2 (b763910) fixes:
+
+- Echo guard redesign (NF-01, NF-02): a transcript is echo only if its speech ONSET overlapped real playout (`PlaybackBuffer.bursts` / `last_played_time`, taken when samples leave the buffer) or began within 0.7 s (was 1.5 s) after the last played frame, AND it matches: AEC off, recently played text (or speech that stopped when playback paused); AEC on, never text, but a weak AEC residual relative to the far-end reference (< 0.15) or speech that stopped when playback paused. After playout + tail the text window no longer applies: "Yes, run the tests now." is sent.
+- Confirmations (NF-03, NF-04, NF-08, CT-13): one slot per request, asked one at a time (asyncio.Lock); an answer counts only if its speech began after THAT question finished playing. Only "yes, do it" / "yes" / "confirm" / "go ahead" (+ "sir"/"please") confirm; "okay", "sure", "yeah", "yep", "yup", "ok" never do. Unanswered after 20 s: "Cancelled." and deny / drop. Cleared on barge-in or a new turn. The no-AEC interrupt-word gate stays on during the question's playout. A spoken "yes, do it" now allows the tool by voice.
+- `/talk` hardening (CT-11, NF-06): new `claude-talk from-talk --cwd DIR` (accepts nothing else; plan mode, no project settings, confirmation on, continues the last conversation). talk.md runs exactly that, no `$ARGUMENTS`, no argument-hint. With `CLAUDECODE` set, `--project-settings`, `--no-confirm-tools`, `--allow-unsafe-mode-from-talk`, `--i-understand-voice-risk` and non-plan modes are refused (exit 2, one line, no override). A project command that shadows `/review` etc. needs confirmation.
+- NF-05: allow-listed slash commands with spoken arguments need confirmation. NF-09: a lone "review"/"simplify" is a normal request; an unavailable command sends your words to Claude. NF-11: "slash add-dir /" keeps the path.
+- NF-07/NF-17: every tool except read-only ones (Read, Grep, Glob, LS, WebSearch, TodoWrite, NotebookRead) is confirmed (MCP, WebFetch, Task included); the hook matches all tools, is created before the brain (`ConfirmGate`, unbound = deny) and `build_options` refuses to run without it outside plan mode.
+- NF-10: STT seam de-duplication needs 2+ matching words. NF-12: AEC on unless the output looks like headphones (or `--force-headphones`). NF-13: "I only caught the first 30 seconds." NF-14: "Still working" after 30 s, abandon after 120 s (was 90 s / 600 s). CT-19: paths keep the sentence period; inline commands become "a command".
+- NF-15: `scripts/sim_session.py` cut-off criterion compares the time a chunk was dropped (not when synthesis began) and now also fails if any audio starts during a barge-in check. NF-16: CI runs `mypy src`.
+- CT-08 (8 s hang on macOS) is still OPEN: the root cause needs a Mac run with `--debug-log`.
+
 ## 0.1.2 (unreleased)
 
 - Self-echo guard in every mode, including `--headphones` / AEC off: transcripts that fuzzy-match what Claude spoke in the last 30 s (plus a 1.5 s tail after playback) are ignored as `(echo)`, are never sent to Claude and never interrupt it; a paused reply resumes. End phrases are never treated as echo. Barge-in candidates that go silent as soon as playback pauses are also treated as echo (the speaker stopped, a real user keeps talking). Fillers keep their filler reason. Stdlib only (difflib + fuzzy token matching). Fixes a feedback loop on a MacBook with `--headphones` on the built-in speakers ("Fail as your privacy." was Claude's own summary).

@@ -164,15 +164,28 @@ def _inline_code(m: re.Match) -> str:
         return " a link "
     if _PATH_RE.fullmatch(inner):
         return " a file "
+    if re.search(r"\s", inner):
+        return " a command "  # `rm -rf build`: dropped as one unit, the sentence stays whole
     return " "
+
+
+def _path_sub(m: re.Match) -> str:
+    """A path becomes "a file"; a sentence period swallowed by the path match is kept (CT-19)."""
+    return " a file. " if m.group(0).endswith(".") and not m.group(0).endswith("..") else " a file "
 
 
 def _redact(t: str) -> str:
     """URLs -> "a link", paths -> "a file", secrets and token-like strings dropped."""
     t = _URL_RE.sub(" a link ", t)
     t = _SECRET_RE.sub(" ", t)
-    t = _PATH_RE.sub(" a file ", t)
+    t = _PATH_RE.sub(_path_sub, t)
     return re.sub(r"\b(a (?:file|link))(?:\s+\1\b)+", r"\1", t)
+
+
+def _tidy(t: str) -> str:
+    t = re.sub(r"\s+([.,!?;:])", r"\1", t)
+    t = re.sub(r"([.!?])(?:\s*[.,;:])+", r"\1", t)
+    return re.sub(r"\s{2,}", " ", t).strip()
 
 
 def strip_for_speech(text: str) -> str:
@@ -223,8 +236,7 @@ def clean_spoken(text: str) -> str:
     t = _redact(t)
     t = _EMPH_RE.sub(_emph, t)
     t = re.sub(r"[*#`|]+", " ", t)
-    t = re.sub(r"\s+([.,!?;:])", r"\1", t)
-    return re.sub(r"\s{2,}", " ", t).strip()
+    return _tidy(t)
 
 
 _LIST_LINE_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+", re.M)

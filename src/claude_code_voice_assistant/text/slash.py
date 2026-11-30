@@ -72,12 +72,16 @@ def _candidates(available: set[str] | None) -> set[str]:
 
 
 def _classify(name: str, available: set[str] | None, args: str = "",
-              fuzzy: bool = False) -> SlashMatch:
+              fuzzy: bool = False, shadowed: frozenset[str] | set[str] = frozenset()) -> SlashMatch:
     if available is not None and name not in available:
         return SlashMatch(None, False, "unavailable", "")
     prompt = f"/{name}" + (f" {args}" if args else "")
     if fuzzy:
         return SlashMatch(f"/{name}", True, "fuzzy", prompt)
+    if name in ALLOWED and name in shadowed:
+        return SlashMatch(f"/{name}", True, "project-shadowed", prompt)  # NF-06: not the built-in
+    if name in ALLOWED and args:
+        return SlashMatch(f"/{name}", True, "allowed-with-args", prompt)  # NF-05: free-form args
     if name in ALLOWED:
         return SlashMatch(f"/{name}", False, "allowed", prompt)
     if name in DANGEROUS:
@@ -105,7 +109,28 @@ def _resolve(words: list[str], available: set[str] | None) -> tuple[str, bool] |
     return None
 
 
-def map_spoken_command(text: str, available: set[str] | None = None) -> SlashMatch | None:
+def _raw_args(text: str, name_words: int) -> str | None:
+    """The original words after the spoken "slash <name>" (no token fixes: "/" stays "/")."""
+    words = text.strip().split()
+    for i, w in enumerate(words):
+        lw = w.lower().strip(",.!?")
+        if lw in ("slash", "slashed", "flash", "/"):
+            rest = words[i + 1 + name_words:]
+            break
+        if lw.startswith("/") and len(lw) > 1:
+            rest = words[i + name_words:]
+            break
+    else:
+        return None
+    s = " ".join(rest).strip()
+    s = s.rstrip(",!?")
+    if s.endswith(".") and not s.endswith("/."):
+        s = s[:-1]
+    return s
+
+
+def map_spoken_command(text: str, available: set[str] | None = None,
+                       shadowed: frozenset[str] | set[str] = frozenset()) -> SlashMatch | None:
     tokens = _tokens(text)
     if not tokens:
         return None
@@ -124,10 +149,14 @@ def map_spoken_command(text: str, available: set[str] | None = None) -> SlashMat
             name, args = "-".join(rest[:2]), rest[2:]
         else:
             name, args = rest[0], rest[1:]
+        raw = _raw_args(text, 1 + name.count("-") if "-".join(rest[:2]) == name and len(rest) >= 2
+                        and name.count("-") == 1 else 1)
+        if raw is not None:
+            args = raw.split()  # NF-11: keep "/" and paths exactly as spoken
         res = _resolve([name], available)
         if res is None:
-            return _classify(name, available, " ".join(args))
-        return _classify(res[0], available, " ".join(args), fuzzy=res[1])
+            return _classify(name, available, " ".join(args), shadowed=shadowed)
+        return _classify(res[0], available, " ".join(args), fuzzy=res[1], shadowed=shadowed)
 
     words = _strip_filler(tokens)
     if words is None or not words:
@@ -141,9 +170,11 @@ def map_spoken_command(text: str, available: set[str] | None = None) -> SlashMat
             words = words[:-1]
     if not words or len(words) > 3:
         return None
+    if verb is None and len(words) == 1:
+        return None  # NF-09: a lone "review" / "simplify" is a normal request; needs "run"/"slash"
     res = _resolve(words, available)
     if res is not None:
-        return _classify(res[0], available, fuzzy=res[1])
+        return _classify(res[0], available, fuzzy=res[1], shadowed=shadowed)
     # Unknown single name: only "run <name>" for a command that actually exists (discovered from
     # the session, or a built-in dangerous one). "run tests" stays a normal request.
     if (
@@ -152,14 +183,15 @@ def map_spoken_command(text: str, available: set[str] | None = None) -> SlashMat
         and re.fullmatch(r"[a-z][a-z0-9\-]*", words[0])
         and (words[0] in DANGEROUS or (available is not None and words[0] in _candidates(available)))
     ):
-        return _classify(words[0], available)
+        return _classify(words[0], available, shadowed=shadowed)
     return None
 
 
-_YES = {
-    "yes", "yeah", "yep", "yup", "sure", "confirm", "confirmed", "do it",
-    "go ahead", "run it", "ok", "okay", "please do", "affirmative",
-}
+# NF-04: only explicit phrases confirm a tool or a pending command. "okay", "sure", "yeah",
+# "yep", "yup" and "ok" NEVER do (a TV or a colleague says them all the time).
+_YES = frozenset({"yes", "yes do it", "confirm", "go ahead"})
+# light STT variants of the same phrase: "Yes, sir." (for "Yes."), "yes please", "yes, do it please"
+_YES_SUFFIX = frozenset({"please", "sir"})
 _NO = {
     "no", "nope", "nah", "cancel", "stop", "dont", "do not", "never mind",
     "nevermind", "forget it", "abort", "dont do it", "do not do it", "dont run it",
@@ -194,6 +226,10 @@ def is_denial(text: str) -> bool:
 
 
 def is_confirmation(text: str) -> bool:
+    """The WHOLE utterance is one of "yes, do it" / "yes" / "confirm" / "go ahead"."""
     if is_denial(text):
         return False
-    return _phrase_set_match(text, _YES)
+    words = _norm(text).split()
+    while len(words) > 1 and words[-1] in _YES_SUFFIX:
+        words = words[:-1]
+    return " ".join(words) in _YES

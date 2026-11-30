@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
-from .base import Brain, BrainEvent, BrainOptions, TextDelta, ToolUse, TurnDone
+from .base import READ_ONLY_TOOLS, Brain, BrainEvent, BrainOptions, TextDelta, ToolUse, TurnDone
 
 
 class _TurnState:
@@ -64,7 +64,9 @@ def map_message(msg: Any, st: _TurnState) -> list[BrainEvent]:
     return out
 
 
-CONFIRM_TOOLS_MATCHER = "Bash|Write|Edit|MultiEdit|NotebookEdit"
+# NF-07: match EVERY tool (None = no filter); the hook itself lets read-only tools through
+# without an opinion, so a new or MCP tool is confirmed by default (fail closed).
+CONFIRM_TOOLS_MATCHER: str | None = None
 CONFIRM_TIMEOUT_S = 300  # a spoken yes/no can take a while; SDK default is 60 s
 
 
@@ -73,6 +75,8 @@ def make_confirm_hook(confirm: Callable[[str, dict[str, Any]], Awaitable[bool]])
 
     async def _hook(hook_input: Any, tool_use_id: str | None, context: Any) -> dict[str, Any]:
         name = str(hook_input.get("tool_name", "")) if isinstance(hook_input, dict) else ""
+        if name in READ_ONLY_TOOLS:
+            return {}  # no opinion: the normal permission rules apply
         tin = hook_input.get("tool_input") if isinstance(hook_input, dict) else None
         try:
             ok = bool(await confirm(name, tin if isinstance(tin, dict) else {}))
@@ -126,6 +130,8 @@ class SdkBrain(Brain):
             kw["max_turns"] = o.max_turns
         if o.can_use_tool is not None:
             kw["can_use_tool"] = o.can_use_tool  # SDK routes it via --permission-prompt-tool stdio
+        if o.require_confirm and o.permission_mode != "plan" and o.pre_tool_confirm is None:
+            raise RuntimeError("tool confirmation is required outside plan mode but no confirm hook is set")
         if o.pre_tool_confirm is not None:
             from claude_agent_sdk import HookMatcher
 

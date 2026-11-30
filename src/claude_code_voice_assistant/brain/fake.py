@@ -50,7 +50,7 @@ class FakeBrain(Brain):
                 break
             if i in tools:
                 yield ToolUse(tools[i], f"tool-{i}")
-                if self.pre_tool_confirm is not None and tools[i] in ("Bash", "Write", "Edit", "MultiEdit"):
+                if self.pre_tool_confirm is not None:  # every tool, like the SDK hook (NF-07)
                     ok = await self.pre_tool_confirm(tools[i], {})
                     self.log.append(f"tool:{tools[i]}:{'allow' if ok else 'deny'}")
                     if not ok:

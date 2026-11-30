@@ -142,12 +142,13 @@ class EchoMatch:
 class SpokenEchoGuard:
     """Rolling window of recently spoken text; ``check`` says whether a transcript is self-echo.
 
-    ``threshold`` applies once playback has ended (plus ``echo_tail_s``); while Claude is still
-    audible (or within the tail) the stricter-for-echo ``playing_threshold`` is used, because
-    anything the mic hears then is most likely the speaker, and STT of echo is heavily garbled.
+    Text similarity alone never decides (NF-01/NF-02): a transcript can only be echo if its
+    speech ONSET overlapped real playout or started within ``echo_tail_s`` after the last
+    played frame (``audible``). Anything that starts later is the user, even if it repeats
+    Claude's words. Inside that window ``playing_threshold`` applies (STT of echo is garbled).
     """
 
-    def __init__(self, window_s: float = 30.0, echo_tail_s: float = 1.5, threshold: float = 0.65,
+    def __init__(self, window_s: float = 30.0, echo_tail_s: float = 0.7, threshold: float = 0.65,
                  clock: Callable[[], float] = time.monotonic, playing_threshold: float = 0.55) -> None:
         self.window_s = window_s
         self.echo_tail_s = echo_tail_s
@@ -179,7 +180,14 @@ class SpokenEchoGuard:
         self._spoken = deque(keep)
         return [s for _, s in keep]
 
-    def check(self, transcript: str, now: float | None = None) -> EchoMatch:
+    def check(self, transcript: str, now: float | None = None, onset: float | None = None,
+              audible: bool | None = None) -> EchoMatch:
+        """``onset``: when the utterance's speech began (default ``now``). ``audible``: the caller's
+        playout-timing verdict for that onset; default: onset within the tail of ``note_playback``."""
+        if audible is None:
+            audible = self.in_tail(onset if onset is not None else now)
+        if not audible:
+            return EchoMatch(False, 0.0)
         texts = self.active_texts(now)
         if not texts or not tokens(transcript):
             return EchoMatch(False, 0.0)
@@ -192,8 +200,7 @@ class SpokenEchoGuard:
             sc = echo_score(transcript, s)
             if sc > best:
                 best, which = sc, s
-        th = self.playing_threshold if self.in_tail(now) else self.threshold
-        return EchoMatch(best >= th, best, which)
+        return EchoMatch(best >= self.playing_threshold, best, which)
 
     def in_tail(self, now: float | None = None) -> bool:
         """Playback is audible or ended less than ``echo_tail_s`` ago."""

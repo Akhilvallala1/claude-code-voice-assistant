@@ -57,7 +57,7 @@ def test_ct01_prefix_and_substring_of_played_sentence_is_echo():
     g = SpokenEchoGuard()
     g.record(spoken, 0.0)
     g.note_playback(5.0)
-    assert g.check("I looked at the project.", 6.0).is_echo
+    assert g.check("I looked at the project.", 5.6).is_echo  # onset inside the ~700 ms tail
     assert g.check("The main function.", 5.5).is_echo  # prefix of the second sentence
     assert not g.check("How many tests are there?", 20.0).is_echo
 
@@ -268,8 +268,15 @@ def test_ct11_non_plan_refused_from_claude_code():
     from claude_code_voice_assistant.config import Config
 
     env = {"CLAUDECODE": "1"}
-    assert "allow-unsafe-mode-from-talk" in check_mode_safety(Config(permission_mode="acceptEdits"), env=env)
-    assert check_mode_safety(Config(permission_mode="acceptEdits", allow_unsafe_mode_from_talk=True), env=env) is None
+    assert "permission-mode acceptEdits" in check_mode_safety(Config(permission_mode="acceptEdits"), env=env)
+    # NF-06: no override from inside Claude Code
+    assert check_mode_safety(Config(permission_mode="acceptEdits", allow_unsafe_mode_from_talk=True), env=env)
+    for kw in ({"project_settings": True}, {"confirm_tools": False}, {"allow_unsafe_mode_from_talk": True},
+               {"i_understand_voice_risk": True}, {"permission_mode": "bypassPermissions",
+                                                   "i_understand_voice_risk": True}):
+        err = check_mode_safety(Config(**kw), env=env)
+        assert err and "\n" not in err, kw
+        assert check_mode_safety(Config(fake=True, **kw), env=env), kw
     assert check_mode_safety(Config(), env=env) is None
 
 
@@ -298,9 +305,10 @@ async def test_slash_custom_command_needs_confirmation():
 async def test_slash_clear_needs_confirmation_and_plain_requests_pass():
     brain = FakeBrain()
     s, _ = text_session(brain)
-    await asyncio.wait_for(s.run(reader(["clear", "run the tests", None])), 10)
-    # "clear" asked; "run the tests" is not a yes, so it is a normal request
+    await asyncio.wait_for(s.run(reader(["slash clear", "run the tests", None])), 10)
+    # "/clear" asked; "run the tests" is not a yes, so it is a normal request and drops it
     assert brain.sent == ["run the tests"]
+    assert s._slot is None
 
 
 def test_slash_echo_of_tts_is_rejected():

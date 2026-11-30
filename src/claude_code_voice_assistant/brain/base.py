@@ -54,6 +54,28 @@ class BrainOptions:
     # fires for Edit/Write that acceptEdits would auto-approve). Return True to allow.
     # CliBrain does not support it (no in-process hook channel); callers must refuse or warn.
     pre_tool_confirm: Callable[[str, dict[str, Any]], Awaitable[bool]] | None = None
+    # NF-17: confirm_tools outside plan mode; build_options refuses to run without the hook.
+    require_confirm: bool = False
+
+
+# NF-07: every tool is confirmed by voice outside plan mode EXCEPT these read-only ones
+READ_ONLY_TOOLS = frozenset({"Read", "Grep", "Glob", "LS", "WebSearch", "TodoWrite", "NotebookRead"})
+
+
+class ConfirmGate:
+    """The PreToolUse confirmation callable, created BEFORE the brain (NF-17) and bound to the
+    session later. Unbound, it denies (fail closed)."""
+
+    def __init__(self) -> None:
+        self.target: Callable[[str, dict[str, Any]], Awaitable[bool]] | None = None
+
+    def bind(self, target: Callable[[str, dict[str, Any]], Awaitable[bool]]) -> None:
+        self.target = target
+
+    async def __call__(self, name: str, tool_input: dict[str, Any]) -> bool:
+        if self.target is None:
+            return False
+        return bool(await self.target(name, tool_input))
 
 
 class Brain(abc.ABC):
@@ -89,6 +111,18 @@ class Brain(abc.ABC):
 
 
 PROJECT_SETTINGS_FILES = ("settings.json", "settings.local.json")
+
+
+def project_command_names(cwd: str | os.PathLike[str] | None) -> frozenset[str]:
+    """Names of the project's own slash commands (.claude/commands/**/*.md). With
+    --project-settings these can shadow built-ins such as /review (NF-06)."""
+    base = os.path.join(os.fspath(cwd) if cwd else os.getcwd(), ".claude", "commands")
+    names: set[str] = set()
+    for _root, _dirs, files in os.walk(base):
+        for f in files:
+            if f.endswith(".md"):
+                names.add(f[:-3].lower())
+    return frozenset(names)
 
 
 def find_project_claude_settings(cwd: str | os.PathLike[str] | None) -> dict[str, Any]:

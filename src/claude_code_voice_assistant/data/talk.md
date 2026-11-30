@@ -1,7 +1,6 @@
 ---
 description: Start a hands-free, two-way spoken conversation with Claude Code (claude-talk)
-argument-hint: "[extra claude-talk flags, e.g. --headphones]"
-allowed-tools: Bash(claude-talk talk --cwd:*), Bash(claude-talk --version)
+allowed-tools: Bash(claude-talk from-talk --cwd:*), Bash(claude-talk --version)
 ---
 
 The user wants to talk to Claude Code out loud using **claude-talk** (the
@@ -24,21 +23,19 @@ Do this:
    the Bash tool timeout), then tell the user to start talking:
 
    ```
-   claude-talk talk --cwd "$PWD" --continue $ARGUMENTS
+   claude-talk from-talk --cwd "$PWD"
    ```
 
-   `--continue` resumes the most recent claude-talk conversation for this
-   directory and starts a fresh one automatically when there is none. If an
-   older claude-talk prints that no previous session exists, rerun the same
-   command without `--continue`.
+   Run exactly that command. Do not add any other flag or argument:
+   `from-talk` accepts only `--cwd` and refuses anything else. It resumes the
+   most recent claude-talk conversation for this directory (or starts a fresh
+   one), in `plan` (read-only) permission mode with project settings off and
+   spoken tool confirmation on. These cannot be changed from `/talk`; a user
+   who wants other settings must run `claude-talk talk ...` in their own
+   terminal.
 
    This starts a separate Claude Code session for the conversation (it does
    not take over this one).
-
-   The permission mode is `plan` (read-only). When launched from `/talk`,
-   claude-talk refuses any other permission mode unless the user explicitly
-   passes `--allow-unsafe-mode-from-talk` as well. Never add that flag or a
-   different `--permission-mode` yourself; only pass what the user typed.
 3. The session keeps running in the background until the user says
    "goodbye" or "end talk", stays silent longer than the silence timeout, or
    presses Ctrl-C. Models are downloaded on the first run (tens of MB).
