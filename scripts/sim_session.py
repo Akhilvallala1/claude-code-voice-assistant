@@ -119,7 +119,7 @@ class LoggingTTS:
         self.calls: list[dict] = []
 
     def synthesize(self, text, on_chunk):
-        rec = {"t": time.monotonic(), "text": text, "chunks": 0, "dropped": 0, "written": 0}
+        rec = {"t": time.monotonic(), "text": text, "chunks": 0, "dropped": 0, "written": 0, "drop_t": None}
         self.calls.append(rec)
 
         def cb(c):
@@ -129,6 +129,8 @@ class LoggingTTS:
                 rec["written"] += len(c)
             else:
                 rec["dropped"] += 1
+                if rec["drop_t"] is None:
+                    rec["drop_t"] = time.monotonic()  # when the chunk was discarded, not when synthesis began
             return ok
         self.tts.synthesize(text, cb)
 
@@ -385,12 +387,26 @@ def report(out, res, s, ltts, sent, simlog, console, t0, a, proj) -> None:
     # 4 no empty Claude lines / cut-offs
     empty = [ln for ln in console.splitlines() if ln.strip() == "Claude:"]
     barge_t = next((t for t, k, _ in res.events if k == "interrupt"), 1e18)
-    cut = [c["text"] for c in ltts.calls if c["dropped"] and c["t"] < barge_t - 0.05 and c["text"] != "Ready."]
+    # NF-15: a sentence whose chunks were discarded BEFORE the barge-in was accepted is a real
+    # cut-off. A sentence that was still being synthesized when the user's barge-in was accepted
+    # (its synthesis STARTED before the interrupt, its chunk was dropped AFTER it) belongs to the
+    # interrupted turn and is correctly discarded, so the drop time is compared, not the start.
+    cut = [c["text"] for c in ltts.calls if c["dropped"] and c["drop_t"] is not None
+           and c["drop_t"] < barge_t - 0.05 and c["text"] != "Ready."]
+    # ... and the paused reply must stay silent during the barge-in check (no new audio plays)
+    checks = [t for t, k, _ in res.events if k == "barge_check"]
+    ends = sorted(t for t, k, _ in res.events if k in ("resume", "interrupt"))
+    bursts = list(getattr(s.audio.playback, "bursts", []))
+    in_check = []
+    for c0 in checks:
+        c1 = next((t for t in ends if t >= c0), 1e18)
+        in_check += [b for b in bursts if b[0] > c0 + 0.05 and b[0] < c1 - 0.05]
     first_send = next((t for t, k, _ in res.events if k == "send"), 1e18)
     warm_played = [w for w in s.audio.writes if w[0] < first_send]  # audio written before any reply
-    cut_ok = not empty and not cut and not warm_played
+    cut_ok = not empty and not cut and not warm_played and not in_check
     crit.append(("No empty 'Claude:' lines, no cut-off speech in successful turns, warmup never played", cut_ok,
-                 f"empty_lines={len(empty)}, cut_before_barge={cut}, warmup_played={len(warm_played)}"))
+                 f"empty_lines={len(empty)}, cut_before_barge={cut}, warmup_played={len(warm_played)}, "
+                 f"audio_started_in_barge_check={len(in_check)}"))
     overall = all(ok for _, ok, _ in crit)
     head = ["## Result: " + ("PASS" if overall else "FAIL"), "", "| criterion | result | evidence |", "|---|---|---|"]
     head += [f"| {n} | {'PASS' if ok else 'FAIL'} | {e.replace('|', '/')} |" for n, ok, e in crit]
