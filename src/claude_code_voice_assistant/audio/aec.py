@@ -87,11 +87,15 @@ class ReferenceBuffer:
         with self._lock:
             if t_adc is not None and self._ts and self._ts[0] is not None:
                 q, ts = self._q, self._ts
-                while len(q) > 1 and ts[1] is not None and abs(ts[1] - t_adc) <= abs(ts[0] - t_adc):
+                while len(q) > 1:
+                    a, b = ts[0], ts[1]
+                    if a is None or b is None or abs(b - t_adc) > abs(a - t_adc):
+                        break
                     q.popleft()
                     ts.popleft()
                     self.skipped += 1
-                if ts[0] - t_adc > FRAME / SR / 2:  # nothing due yet
+                t0 = ts[0]
+                if t0 is not None and t0 - t_adc > FRAME / SR / 2:  # nothing due yet
                     self.starved += 1
                     return np.zeros(FRAME, dtype=np.float32)
                 ts.popleft()

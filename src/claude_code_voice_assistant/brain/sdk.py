@@ -42,7 +42,7 @@ def map_message(msg: Any, st: _TurnState) -> list[BrainEvent]:
             return out
         for b in getattr(msg, "content", []) or []:
             bn = type(b).__name__
-            if bn == "TextBlock" and not st.saw_delta and getattr(b, "text", ""):
+            if bn == "TextBlock" and not st.saw_delta and bool(getattr(b, "text", "")):
                 out.append(TextDelta(b.text))  # partial messages disabled / missed: use full text
             elif bn in ("ToolUseBlock", "ServerToolUseBlock"):
                 tid = getattr(b, "id", None)

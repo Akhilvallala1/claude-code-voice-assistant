@@ -16,6 +16,7 @@ import re
 import statistics
 import time
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -77,7 +78,11 @@ def make_tts(mm: ModelManager, mid: str, threads: int):
 
 def synth(tts, text: str) -> np.ndarray:
     parts: list[np.ndarray] = []
-    tts.synthesize(text, lambda c: parts.append(c) or True)
+    def keep(c: np.ndarray) -> bool:
+        parts.append(c)
+        return True
+
+    tts.synthesize(text, keep)
     return np.concatenate(parts) if parts else np.zeros(0, np.float32)
 
 
@@ -177,7 +182,7 @@ def run(stt_ids: list[str] | None = None, tts_ids: list[str] | None = None, thre
     stt_ids = stt_ids or [s.id for s in REGISTRY.values() if s.kind == "stt"]
     tts_ids = tts_ids or [s.id for s in REGISTRY.values() if s.kind == "tts"]
     utts = make_utterances(mm, cache_dir() / "bench")
-    res = {"machine": cpu_desc(), "threads": threads, "utterances": len(utts),
+    res: dict[str, Any] = {"machine": cpu_desc(), "threads": threads, "utterances": len(utts),
            "stt": bench_stt(mm, stt_ids, utts, threads, repeats) if stt_ids != ["none"] else [],
            "tts": bench_tts(mm, tts_ids, threads) if tts_ids != ["none"] else []}
     print(f"machine: {res['machine']}, threads per model: {threads}, {len(utts)} utterances x {repeats}")

@@ -95,6 +95,7 @@ class SherpaStreamingSTT:
     def feed(self, samples: np.ndarray, sample_rate: int = 16000) -> None:
         if self._s is None:
             self.begin()
+        assert self._s is not None
         self._s.accept_waveform(sample_rate, np.asarray(samples, dtype=np.float32))
         self._drain(self._s)
 

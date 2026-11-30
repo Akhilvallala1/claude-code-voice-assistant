@@ -12,6 +12,7 @@ import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 RELEASE = "https://github.com/k2-fsa/sherpa-onnx/releases/download"
 
@@ -227,6 +228,7 @@ class ModelManager:
         if not spec.sha256 and os.environ.get("CCVA_ALLOW_UNPINNED") != "1":
             raise ModelError(f"{spec.id}: no pinned sha256; refusing to download "
                              "(set CCVA_ALLOW_UNPINNED=1 to override)")
+        resp: Any
         try:
             resp = self.opener(spec.url)
         except Exception as e:  # network errors

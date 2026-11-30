@@ -39,7 +39,9 @@ PERMISSION_HELP = (
 
 
 def _talk_args(p: argparse.ArgumentParser) -> None:
-    T = lambda: dict(action="store_const", const=True, default=None)  # noqa: E731
+    def T() -> dict[str, Any]:
+        return {"action": "store_const", "const": True, "default": None}
+
     g = p.add_argument_group("Claude Code (brain)")
     g.add_argument("--cwd", help="working directory for Claude Code (default: current directory)")
     g.add_argument("--permission-mode", choices=PERMISSION_MODES, help=PERMISSION_HELP)
@@ -239,8 +241,8 @@ def from_talk_config(cwd: str, env: dict[str, str] | None = None) -> Config:
     cfg.confirm_tools = True
     cfg.allow_unsafe_mode_from_talk = False
     cfg.i_understand_voice_risk = False
-    cfg.allowed_tools = None
-    cfg.disallowed_tools = None
+    cfg.allowed_tools = []
+    cfg.disallowed_tools = []
     cfg.resume = None
     cfg.brain = "sdk"
     cfg.fake = False
@@ -508,6 +510,7 @@ def build_session(cfg: Config) -> tuple[Any, Any]:
     log = (lambda *_a, **_k: None) if cfg.quiet else (lambda m: print(f"[claude-talk] {m}", file=sys.stderr))
     shadowed: frozenset[str] = frozenset()
     confirm_on = bool(cfg.confirm_tools) and cfg.permission_mode != "plan" and not cfg.fake
+    brain: Any
     if cfg.fake:
         brain = FakeBrain(delay_s=0.05)
         vad, stt, tts = EnergyVAD(), FakeSTT(), FakeTTS(16000)
@@ -549,6 +552,7 @@ def build_session(cfg: Config) -> tuple[Any, Any]:
         out_wav = str(Path(tmpd) / "reply.wav")
     reference = ReferenceBuffer(cfg.aec_ref_offset_ms)
     aec = None
+    audio: Any
     try:
         if cfg.text:
             audio = NullAudioIO(tts.sample_rate, out_wav, reference)
@@ -622,7 +626,10 @@ def _start_ptt_thread(session: Any, loop: asyncio.AbstractEventLoop) -> None:
         for _line in sys.stdin:
             pressed = not pressed
             p = pressed
-            loop.call_soon_threadsafe(lambda p=p: session._handle(session.sm.on_ptt(p, session.clock())))
+            def press(p: bool = p) -> None:
+                session._handle(session.sm.on_ptt(p, session.clock()))
+
+            loop.call_soon_threadsafe(press)
             print("[recording]" if p else "[sent]", file=sys.stderr)
 
     threading.Thread(target=run, daemon=True, name="ccva-ptt").start()

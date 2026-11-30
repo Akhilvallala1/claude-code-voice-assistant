@@ -17,7 +17,7 @@ import time
 from collections import deque
 from collections.abc import Callable
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 import numpy as np
 
@@ -169,13 +169,13 @@ class PlaybackBuffer:
                 fire_idle = True
             self.samples_played += got
             if got:
-                t0 = now + max(0.0, lead_s)
-                t1 = t0 + got / self.sample_rate
-                if fire_start or not self.bursts or t0 - self.bursts[-1][1] > 0.25:
-                    self.bursts.append([t0, t1])
+                p0 = now + max(0.0, lead_s)
+                p1 = p0 + got / self.sample_rate
+                if fire_start or not self.bursts or p0 - self.bursts[-1][1] > 0.25:
+                    self.bursts.append([p0, p1])
                 else:
-                    self.bursts[-1][1] = t1
-                self.last_played_time = t1
+                    self.bursts[-1][1] = p1
+                self.last_played_time = p1
         if self.reference is not None:
             y = self._ref_rs.process(out)
             # the resampler output ends where this block ends
@@ -330,8 +330,8 @@ class SoundDeviceAudioIO:
         self.playback = PlaybackBuffer(out_sample_rate, reference)
         self.input_device = _dev(input_device)
         self.output_device = _dev(output_device)
-        self._in = None
-        self._out = None
+        self._in: Any = None
+        self._out: Any = None
         self.status_errors = 0
         # ADC time (PortAudio stream clock) of the mic frame being delivered to on_mic_frame, or
         # None if the host API gives no timestamps. Read it synchronously inside the callback to

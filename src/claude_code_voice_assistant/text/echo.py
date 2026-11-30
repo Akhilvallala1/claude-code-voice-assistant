@@ -33,7 +33,12 @@ def tokens(text: str) -> list[str]:
 def _dedup(words: list[str]) -> list[str]:
     """Drop repeated words (STT hallucination loops like "3%. 3%. 4%. 4%. 4%.")."""
     seen: set[str] = set()
-    return [w for w in words if not (w in seen or seen.add(w))]
+    out: list[str] = []
+    for w in words:
+        if w not in seen:
+            seen.add(w)
+            out.append(w)
+    return out
 
 
 def edit_distance(a: str, b: str, limit: int = 3) -> int:

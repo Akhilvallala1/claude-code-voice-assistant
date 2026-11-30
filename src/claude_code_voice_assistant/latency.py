@@ -137,7 +137,7 @@ class LatencyTracker:
         return cur
 
     def summary(self) -> dict[str, float]:
-        tots = [t.total_ms() for t in self.turns if t.total_ms() is not None]
+        tots = [v for v in (t.total_ms() for t in self.turns) if v is not None]
         if not tots:
             return {}
         s = sorted(tots)
