@@ -484,7 +484,9 @@ class VoiceSession:
             elif isinstance(a, PausePlayback):
                 self._event("barge_check")
                 # acoustic echo check only makes sense if Claude was actually audible when we paused
-                playing = self.audio is not None and self.audio.playback.is_playing
+                # (also between two sentences: the TTS gap is not silence for the echo path)
+                playing = self.audio is not None and (self.audio.playback.is_playing
+                                                      or self._audible_at(self.clock()))
                 self._pause_t = self.clock() if playing else None
                 self._post_pause_speech_ms = 0.0
                 if self.audio is not None:
@@ -585,6 +587,10 @@ class VoiceSession:
         # never echo-filtered and never needs an interrupt word (NF-01, NF-08)
         is_answer = slot is not None and (yes or no) and slot.answer_ok(onset)
         audible = self._audible_at(onset)
+        if self.dbg:
+            lp = getattr(self.audio.playback, "last_played_time", None) if self.audio is not None else None
+            self.dbg("heard", state=self.sm.state.name, audible=audible, paused=self._pause_t is not None,
+                     onset_minus_last_played=round(onset - lp, 3) if isinstance(lp, float) else None)
         # fillers/noise keep their gate reason; the echo guard decides only for would-be turns.
         # Echo needs BOTH: onset during playout or its short tail, and an acoustic/text match.
         if (self.opts.echo_guard and gate is None and text.strip() and audible and not is_answer
