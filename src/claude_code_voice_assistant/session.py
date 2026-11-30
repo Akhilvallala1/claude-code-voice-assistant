@@ -8,10 +8,10 @@ import sys
 import threading
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, TextIO, cast
 
 import numpy as np
 
@@ -19,7 +19,7 @@ from .audio.aec import FRAME, SR, EchoCanceller, NullEchoCanceller, ReferenceBuf
 from .audio.gain import normalize_gain
 from .brain.base import Brain, TextDelta, ToolUse, TurnDone
 from .latency import DebugLog, LatencyTracker
-from .speech.stt import STT
+from .speech.stt import STT, StreamingSTT
 from .speech.tts import TTS
 from .speech.vad import VAD
 from .text.echo import SpokenEchoGuard
@@ -243,11 +243,13 @@ class VoiceSession:
 
     async def _warmup(self) -> None:
         loop = asyncio.get_running_loop()
-        if self.tts is not None:
+        tts = self.tts
+        if tts is not None:
             # synthesize and DISCARD: "Ready." must never reach the speakers or the AEC reference
-            await loop.run_in_executor(self._tts_pool, lambda: self.tts.synthesize("Ready.", lambda c: True))
-        if self.stt is not None:
-            await loop.run_in_executor(self._stt_pool, lambda: self.stt.transcribe(np.zeros(SR // 2, np.float32)))
+            await loop.run_in_executor(self._tts_pool, lambda: tts.synthesize("Ready.", lambda c: True))
+        stt = self.stt
+        if stt is not None:
+            await loop.run_in_executor(self._stt_pool, lambda: stt.transcribe(np.zeros(SR // 2, np.float32)))
 
     def request_stop(self, reason: str = "user") -> None:
         if not self.result.reason:
@@ -255,7 +257,7 @@ class VoiceSession:
         self._handle(self.sm.stop(self.clock(), reason))
         self._done.set()
 
-    async def _shutdown(self, tasks: list[asyncio.Future]) -> None:
+    async def _shutdown(self, tasks: Sequence[asyncio.Future[Any]]) -> None:
         self._gen += 1
         if self.audio is not None:
             self.audio.playback.clear()
@@ -346,7 +348,11 @@ class VoiceSession:
                 r = e
             if not loop.is_closed():
                 try:
-                    loop.call_soon_threadsafe(lambda: fut.done() or fut.set_result(r))
+                    def _set(r: Any = r) -> None:
+                        if not fut.done():
+                            fut.set_result(r)
+
+                    loop.call_soon_threadsafe(_set)
                 except RuntimeError:
                     pass
 
@@ -384,8 +390,9 @@ class VoiceSession:
             if isinstance(a, UtteranceStarted):
                 self._capture_speech_ms = 0.0
                 self._capture = [f for (t, f) in self._ring if t >= a.start_time - self.opts.preroll_ms / 1000.0 - 0.005]
-                if self._streaming_stt:
-                    self._stt_pool.submit(self.stt.begin)
+                se = self._stream_engine()
+                if se is not None:
+                    self._stt_pool.submit(se.begin)
                     self._stream_buf = list(self._capture)
                     self._stream_submit()
             elif isinstance(a, UtteranceEnded):
@@ -402,9 +409,10 @@ class VoiceSession:
                     self.latency.mark("endpoint")
                 asyncio.ensure_future(self._transcribe(self._utt_id, audio))
             elif isinstance(a, UtteranceDiscarded):
-                if self._streaming_stt:
+                se = self._stream_engine()
+                if se is not None:
                     self._stream_buf = []
-                    self._stt_pool.submit(self.stt.cancel)
+                    self._stt_pool.submit(se.cancel)
                 if a.tentative:
                     self._barge_end_t = None
                     if self.sm.state is State.THINKING and not self._reply_active and self._carry:
@@ -452,13 +460,22 @@ class VoiceSession:
                     self.result.reason = a.reason
                 self._done.set()
 
+    def _stream_engine(self) -> StreamingSTT | None:
+        """The STT as a streaming engine, or None when streaming STT is not in use."""
+        if not self._streaming_stt or self.stt is None:
+            return None
+        return cast(StreamingSTT, self.stt)
+
     def _stream_submit(self) -> None:
         if not self._stream_buf:
             return
         chunk = np.concatenate(self._stream_buf)
         self._stream_buf = []
+        se = self._stream_engine()
+        if se is None:
+            return
         try:
-            self._stt_pool.submit(self.stt.feed, chunk, SR)
+            self._stt_pool.submit(se.feed, chunk, SR)
         except RuntimeError:
             pass  # pool shut down
 
@@ -466,12 +483,14 @@ class VoiceSession:
         loop = asyncio.get_running_loop()
         if self.stt is None or len(audio) < SR // 10:
             text = ""
-            if self._streaming_stt:
-                self._stt_pool.submit(self.stt.cancel)
+            se = self._stream_engine()
+            if se is not None:
+                self._stt_pool.submit(se.cancel)
         else:
             try:
-                if self._streaming_stt:  # audio was decoded while the user spoke; flush the tail
-                    text = await loop.run_in_executor(self._stt_pool, self.stt.end, SR)
+                se = self._stream_engine()
+                if se is not None:  # audio was decoded while the user spoke; flush the tail
+                    text = await loop.run_in_executor(self._stt_pool, se.end, SR)
                 else:
                     if self.opts.normalize_gain:
                         audio = normalize_gain(audio)
@@ -567,7 +586,9 @@ class VoiceSession:
         else:
             # Nothing streaming (e.g. barge-in while STT was running): drained already.
             self._utt_id += 1  # drop any in-flight transcript
-            self._loop.call_soon(lambda: self._handle(self.sm.on_drain_complete(self.clock())))
+            ev_loop = self._loop
+            if ev_loop is not None:
+                ev_loop.call_soon(lambda: self._handle(self.sm.on_drain_complete(self.clock())))
 
     async def _drain_watchdog(self, task: asyncio.Task | None) -> None:
         """If an interrupted turn does not reach its result in time, abandon it and reconnect."""

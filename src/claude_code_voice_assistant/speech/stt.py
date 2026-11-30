@@ -11,6 +11,20 @@ class STT(Protocol):
     def transcribe(self, samples: np.ndarray, sample_rate: int = 16000) -> str: ...
 
 
+class StreamingSTT(STT, Protocol):
+    """An STT that also decodes incrementally while the user speaks (e.g. SherpaStreamingSTT)."""
+
+    streaming: bool
+
+    def begin(self) -> None: ...
+
+    def feed(self, samples: np.ndarray, sample_rate: int = 16000) -> None: ...
+
+    def end(self, sample_rate: int = 16000) -> str: ...
+
+    def cancel(self) -> None: ...
+
+
 class FakeSTT:
     """Returns queued transcripts in order (or a fixed one)."""
 
