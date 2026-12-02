@@ -592,7 +592,9 @@ def build_session(cfg: Config) -> tuple[Any, Any]:
     from .turn import TurnConfig
 
     log = (lambda *_a, **_k: None) if cfg.quiet else (lambda m: print(f"[claude-talk] {m}", file=sys.stderr))
-    shadowed: frozenset[str] = frozenset()
+    from .brain.base import custom_command_names
+
+    shadowed: frozenset[str] = frozenset() if cfg.fake else custom_command_names(cfg.cwd or os.getcwd())  # R3-10
     plan = cfg.permission_mode == "plan"
     # R3-02: in plan mode the gate still asks before network tools (unless --allow-network-tools)
     confirm_on = bool(cfg.confirm_tools) and not cfg.fake and not (plan and cfg.allow_network_tools)
@@ -614,9 +616,8 @@ def build_session(cfg: Config) -> tuple[Any, Any]:
         if hasattr(bo, "project_settings"):
             bo.project_settings = bool(cfg.project_settings)
         if cfg.project_settings:
-            from .brain.base import find_project_claude_settings, project_command_names
+            from .brain.base import find_project_claude_settings
 
-            shadowed = project_command_names(cfg.cwd or os.getcwd())
 
             ps = find_project_claude_settings(cfg.cwd or os.getcwd())
             if ps.get("hooks"):

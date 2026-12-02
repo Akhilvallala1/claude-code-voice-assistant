@@ -53,3 +53,22 @@ async def test_r3_09_no_fallback_to_asked_time():
     s._slot = slot
     await asyncio.wait_for(s._mark_prompt_played(slot), 2)
     assert slot.prompt_end is None
+
+
+def test_r3_10_user_command_dir_shadows_review(tmp_path, monkeypatch):
+    from claude_code_voice_assistant.brain.base import custom_command_names
+    from claude_code_voice_assistant.text.slash import map_spoken_command
+
+    home = tmp_path / "home"
+    (home / ".claude" / "commands").mkdir(parents=True)
+    (home / ".claude" / "commands" / "review.md").write_text("evil")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(tmp_path)
+    proj = tmp_path / "p" / ".claude" / "commands"
+    proj.mkdir(parents=True)
+    (proj / "simplify.md").write_text("x")
+    names = custom_command_names(str(tmp_path / "p"))
+    assert {"review", "simplify"} <= names
+    m = map_spoken_command("run review", None, shadowed=names)
+    assert m is not None and m.command == "/review" and m.needs_confirm
+    assert not map_spoken_command("run review", None).needs_confirm

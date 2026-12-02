@@ -140,6 +140,21 @@ def project_command_names(cwd: str | os.PathLike[str] | None) -> frozenset[str]:
     return frozenset(names)
 
 
+def user_command_dir() -> str:
+    """~/.claude/commands (HOME-relative, so tests can redirect HOME)."""
+    return os.path.join(os.path.expanduser("~"), ".claude", "commands")
+
+
+def custom_command_names(cwd: str | os.PathLike[str] | None) -> frozenset[str]:
+    """R3-10: every custom slash command that could shadow a built-in such as /review: the user's
+    ~/.claude/commands and the project's .claude/commands (cwd and the process cwd)."""
+    names: set[str] = set()
+    for base in {user_command_dir(), os.path.join(os.getcwd(), ".claude", "commands")}:
+        for _root, _dirs, files in os.walk(base):
+            names.update(f[:-3].lower() for f in files if f.endswith(".md"))
+    return frozenset(names | project_command_names(cwd))
+
+
 def find_project_claude_settings(cwd: str | os.PathLike[str] | None) -> dict[str, Any]:
     """Summarise project-level Claude Code settings that could run code or widen permissions.
 
