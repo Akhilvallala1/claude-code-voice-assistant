@@ -60,6 +60,10 @@ def _talk_args(p: argparse.ArgumentParser) -> None:
                    "(default: user settings only)")
     g.add_argument("--no-confirm-tools", dest="confirm_tools", action="store_const", const=False, default=None,
                    help="outside plan mode, do NOT ask for a spoken 'yes, do it' before Bash/Write/Edit (default: ask)")
+    g.add_argument("--allow-network-tools", **T(),
+                   help="let Claude use WebFetch, WebSearch and MCP tools WITHOUT a spoken 'yes, do it' "
+                   "(default: ask, even in plan mode; they can send file contents off the machine). "
+                   "Refused inside Claude Code")
     g.add_argument("--i-understand-voice-risk", **T(),
                    help="required for --permission-mode bypassPermissions from voice")
     g.add_argument("--allow-unsafe-mode-from-talk", **T(),
@@ -208,7 +212,7 @@ TALK_KEYS = {
     "silence_timeout_s", "end_phrases", "push_to_talk", "headphones", "force_headphones", "aec_delay_ms", "aec_ref_offset_ms",
     "input_device", "output_device", "tool_status", "first_clause_chars", "latency", "latency_log", "text", "wav", "out_wav", "fake", "quiet",
     "keep_audio", "debug_log", "log_content", "project_settings", "confirm_tools", "i_understand_voice_risk",
-    "allow_unsafe_mode_from_talk", "spoken_commands",
+    "allow_unsafe_mode_from_talk", "spoken_commands", "allow_network_tools",
 }
 
 
@@ -243,7 +247,9 @@ def from_talk_config(cwd: str, env: dict[str, str] | None = None) -> Config:
     cfg.allow_unsafe_mode_from_talk = False
     cfg.i_understand_voice_risk = False
     cfg.allowed_tools = []
-    cfg.disallowed_tools = []
+    cfg.disallowed_tools = list(FROM_TALK_DISALLOWED_TOOLS)  # R3-02: no web access from /talk
+    cfg.deny_network_tools = True  # ... and MCP / any network tool is denied by the hook
+    cfg.allow_network_tools = False
     cfg.resume = None
     cfg.brain = "sdk"
     cfg.fake = False
@@ -572,7 +578,9 @@ def build_session(cfg: Config) -> tuple[Any, Any]:
 
     log = (lambda *_a, **_k: None) if cfg.quiet else (lambda m: print(f"[claude-talk] {m}", file=sys.stderr))
     shadowed: frozenset[str] = frozenset()
-    confirm_on = bool(cfg.confirm_tools) and cfg.permission_mode != "plan" and not cfg.fake
+    plan = cfg.permission_mode == "plan"
+    # R3-02: in plan mode the gate still asks before network tools (unless --allow-network-tools)
+    confirm_on = bool(cfg.confirm_tools) and not cfg.fake and not (plan and cfg.allow_network_tools)
     brain: Any
     if cfg.fake:
         brain = FakeBrain(delay_s=0.05)
@@ -585,7 +593,9 @@ def build_session(cfg: Config) -> tuple[Any, Any]:
         if confirm_on:
             # NF-17: the hook exists at construction; the session binds it (unbound = deny)
             bo.pre_tool_confirm = ConfirmGate()
-            bo.require_confirm = True
+            bo.require_confirm = not plan
+            bo.confirm_scope = "network" if plan else ("local" if cfg.allow_network_tools else "all")
+        bo.deny_network = bool(cfg.deny_network_tools)
         if hasattr(bo, "project_settings"):
             bo.project_settings = bool(cfg.project_settings)
         if cfg.project_settings:
@@ -763,6 +773,7 @@ def check_mode_safety(cfg: Config, env: dict[str, str] | None = None) -> str | N
             ("--allowed-tools", bool(cfg.allowed_tools)),
             ("--disallowed-tools", list(cfg.disallowed_tools or []) not in ([], list(FROM_TALK_DISALLOWED_TOOLS))),
             ("--resume", bool(cfg.resume)),
+            ("--allow-network-tools", bool(cfg.allow_network_tools)),
         ) if on]
         if banned:
             return (f"claude-talk: refusing {', '.join(banned)} when started from inside Claude Code (/talk); "

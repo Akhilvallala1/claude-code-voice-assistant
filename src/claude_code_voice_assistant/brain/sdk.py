@@ -5,7 +5,16 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
-from .base import READ_ONLY_TOOLS, Brain, BrainEvent, BrainOptions, TextDelta, ToolUse, TurnDone
+from .base import (
+    READ_ONLY_TOOLS,
+    Brain,
+    BrainEvent,
+    BrainOptions,
+    TextDelta,
+    ToolUse,
+    TurnDone,
+    is_network_tool,
+)
 
 
 class _TurnState:
@@ -70,13 +79,25 @@ CONFIRM_TOOLS_MATCHER: str | None = None
 CONFIRM_TIMEOUT_S = 300  # a spoken yes/no can take a while; SDK default is 60 s
 
 
-def make_confirm_hook(confirm: Callable[[str, dict[str, Any]], Awaitable[bool]]) -> Callable[..., Any]:
-    """Wrap ``confirm(tool_name, tool_input)`` as an SDK PreToolUse hook callback."""
+def _deny(why: str) -> dict[str, Any]:
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                   "permissionDecisionReason": why}}
+
+
+def make_confirm_hook(confirm: Callable[[str, dict[str, Any]], Awaitable[bool]] | None, scope: str = "all",
+                      deny_network: bool = False) -> Callable[..., Any]:
+    """Wrap ``confirm(tool_name, tool_input)`` as an SDK PreToolUse hook callback.
+    scope "network" (plan mode) only asks about tools that can leave the machine (R3-02)."""
 
     async def _hook(hook_input: Any, tool_use_id: str | None, context: Any) -> dict[str, Any]:
         name = str(hook_input.get("tool_name", "")) if isinstance(hook_input, dict) else ""
-        if name in READ_ONLY_TOOLS:
+        net = is_network_tool(name)
+        if net and deny_network:
+            return _deny("network tools are disabled in /talk sessions")
+        if name in READ_ONLY_TOOLS or (scope == "network" and not net) or (scope == "local" and net):
             return {}  # no opinion: the normal permission rules apply
+        if confirm is None:
+            return _deny("no confirmation channel")
         tin = hook_input.get("tool_input") if isinstance(hook_input, dict) else None
         try:
             ok = bool(await confirm(name, tin if isinstance(tin, dict) else {}))
@@ -132,11 +153,11 @@ class SdkBrain(Brain):
             kw["can_use_tool"] = o.can_use_tool  # SDK routes it via --permission-prompt-tool stdio
         if o.require_confirm and o.permission_mode != "plan" and o.pre_tool_confirm is None:
             raise RuntimeError("tool confirmation is required outside plan mode but no confirm hook is set")
-        if o.pre_tool_confirm is not None:
+        if o.pre_tool_confirm is not None or o.deny_network:
             from claude_agent_sdk import HookMatcher
 
-            kw["hooks"] = {"PreToolUse": [HookMatcher(matcher=CONFIRM_TOOLS_MATCHER,
-                                                      hooks=[make_confirm_hook(o.pre_tool_confirm)],
+            hook = make_confirm_hook(o.pre_tool_confirm, o.confirm_scope, o.deny_network)
+            kw["hooks"] = {"PreToolUse": [HookMatcher(matcher=CONFIRM_TOOLS_MATCHER, hooks=[hook],
                                                       timeout=CONFIRM_TIMEOUT_S)]}
         return ClaudeAgentOptions(**kw)
 

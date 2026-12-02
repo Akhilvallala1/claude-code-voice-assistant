@@ -278,10 +278,10 @@ async def test_nf07_unlisted_tools_ask():
     s, _ = text_session(FakeBrain([]), confirm_tools=True, confirm_timeout_s=0.3)
     s._loop = asyncio.get_running_loop()
     s._tts_q = asyncio.Queue()
-    for name in ("mcp__x__send", "WebFetch", "Task"):
+    for name in ("mcp__x__send", "WebFetch", "WebSearch", "Task"):
         assert await s.confirm_tool(name, {}) is False  # asked, no answer -> denied
         assert any("wants to" in x for x in s.result.spoken)
-    for name in ("Read", "Grep", "Glob", "LS", "WebSearch"):
+    for name in ("Read", "Grep", "Glob", "LS"):
         assert await s.confirm_tool(name, {}) is True
 
 

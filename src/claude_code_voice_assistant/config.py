@@ -88,6 +88,8 @@ class Config:
     i_understand_voice_risk: bool = False  # required for bypassPermissions from voice
     allow_unsafe_mode_from_talk: bool = False  # non-plan modes when launched from Claude Code (/talk)
     spoken_commands: bool = True
+    allow_network_tools: bool = False  # R3-02: WebFetch/WebSearch/mcp__* without a spoken confirmation
+    deny_network_tools: bool = False  # R3-02: forced on for from-talk (/talk)
 
 
 ENV_PREFIX = "CCVA_"

@@ -56,12 +56,25 @@ class BrainOptions:
     pre_tool_confirm: Callable[[str, dict[str, Any]], Awaitable[bool]] | None = None
     # NF-17: confirm_tools outside plan mode; build_options refuses to run without the hook.
     require_confirm: bool = False
+    # R3-02: which tools the hook asks about: "all" (non read-only) or "network" (plan mode: only
+    # tools that can send data off the machine). deny_network: refuse those outright (from-talk).
+    confirm_scope: str = "all"
+    deny_network: bool = False
 
 
-FROM_TALK_DISALLOWED_TOOLS: tuple[str, ...] = ()
+# R3-02: /talk (from-talk) never lets data leave the machine. MCP tools have no CLI wildcard that
+# covers every server, so they are also denied by the PreToolUse hook (deny_network).
+FROM_TALK_DISALLOWED_TOOLS: tuple[str, ...] = ("WebFetch", "WebSearch")
+NETWORK_TOOLS = frozenset({"WebFetch", "WebSearch"})
+
+
+def is_network_tool(name: str) -> bool:
+    """Tools that can send data off the machine: web access and any MCP tool."""
+    return name in NETWORK_TOOLS or name.startswith("mcp__")
+
 
 # NF-07: every tool is confirmed by voice outside plan mode EXCEPT these read-only ones
-READ_ONLY_TOOLS = frozenset({"Read", "Grep", "Glob", "LS", "WebSearch", "TodoWrite", "NotebookRead"})
+READ_ONLY_TOOLS = frozenset({"Read", "Grep", "Glob", "LS", "TodoWrite", "NotebookRead"})  # nothing that leaves the machine
 
 
 class ConfirmGate:
