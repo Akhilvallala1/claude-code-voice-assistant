@@ -1,14 +1,24 @@
 name: ci
 
 on:
+  # push only on main; other branches are covered by pull_request (no double 15-job matrix)
   push:
+    branches: [main]
   pull_request:
   # Nightly run with real models (the `models` job below). No secrets, no Claude.
   schedule:
     - cron: "17 6 * * *"
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -16,8 +26,8 @@ jobs:
         python: ["3.10", "3.11", "3.12", "3.13", "3.14"]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ matrix.python }}
       - name: PortAudio (Linux)
@@ -35,16 +45,17 @@ jobs:
   # Nightly job: real sherpa-onnx models (sha256-pinned downloads), cached between runs.
   models:
     if: github.event_name == 'schedule'
+    timeout-minutes: 20
     runs-on: ubuntu-latest
     env:
       CCVA_MODEL_DIR: ${{ github.workspace }}/.ccva-models
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.13"
       - run: sudo apt-get update && sudo apt-get install -y libportaudio2
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: .ccva-models
           key: ccva-models-${{ hashFiles('src/claude_code_voice_assistant/models.py') }}
