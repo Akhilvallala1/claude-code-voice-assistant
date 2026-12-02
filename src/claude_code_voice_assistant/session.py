@@ -97,7 +97,12 @@ class SessionOptions:
     echo_window_s: float = 30.0
     echo_tail_s: float = 0.7  # onset this long after the last played frame can still be echo
     # AEC on: echo iff the residual around the onset is this weak relative to the far-end reference
-    aec_echo_ratio: float = 0.15  # converged AEC3 leaves <~0.1; a user talking over Claude is far above
+    aec_echo_ratio: float = 0.15  # legacy residual/reference ratio (logged only since R3-04)
+    # R3-04: residual / pre-AEC mic energy during the utterance: echo-only speech is mostly removed
+    # by AEC (low), a user's voice survives. Independent of absolute mic gain. One vote only.
+    aec_echo_norm_ratio: float = 0.45
+    # echo-only frames before the onset with residual/mic above this: AEC is not cancelling
+    aec_not_cancelling_ratio: float = 0.6
     echo_threshold: float = 0.65
     # barge-in candidate that stops being speech as soon as playback pauses is the speaker itself:
     # echo if it has less than this much speech after the pause (+ echo delay) and a weak text match
@@ -539,17 +544,30 @@ class VoiceSession:
         return bool(f(onset, self.opts.echo_tail_s))
 
     def _aec_residual_low(self, onset: float) -> tuple[bool, float]:
-        """AEC on: is the cleaned signal around the onset weak relative to the far-end reference?"""
+        """AEC on (R3-04): is the cleaned signal around the onset weak relative to the PRE-AEC mic
+        signal (not the digital reference, so absolute mic gain does not matter)? Returns
+        (low, residual/mic). Without far-end signal near the onset it cannot be echo."""
+        low, ratio, _ = self._aec_votes(onset)
+        return low, ratio
+
+    def _aec_votes(self, onset: float) -> tuple[bool, float, bool]:
         win = [e for e in self._energy if onset - 0.05 <= e[0] <= onset + 1.0]
         ref = max((e[2] for e in self._energy if onset - 0.5 <= e[0] <= onset + 1.0), default=0.0)
         if not win or ref < 1e-3:
-            return False, float("inf")  # no far-end signal near the onset: cannot be echo
+            return False, float("inf"), False
         sp = [e for e in win if e[3]] or win
         res = float(np.sqrt(np.mean([e[1] ** 2 for e in sp])))
         mic = float(np.sqrt(np.mean([e[4] ** 2 for e in sp])))
-        ratio = res / ref
-        self.dbg("aec_residual", res=round(res, 4), mic=round(mic, 4), ref=round(ref, 4))
-        return ratio < self.opts.aec_echo_ratio, ratio
+        ratio = res / mic if mic > 1e-6 else 0.0
+        # how well AEC cancels pure echo: far-end active, no VAD speech, in the 2 s before the onset
+        pre = [e for e in self._energy if onset - 2.0 <= e[0] < onset - 0.05 and not e[3] and e[2] > 1e-3
+               and e[4] > 1e-4]
+        base = (float(np.sqrt(np.mean([e[1] ** 2 for e in pre]))) /
+                max(float(np.sqrt(np.mean([e[4] ** 2 for e in pre]))), 1e-9)) if len(pre) >= 10 else 0.0
+        not_cancelling = base >= self.opts.aec_not_cancelling_ratio or ratio >= self.opts.aec_not_cancelling_ratio
+        self.dbg("aec_residual", res=round(res, 4), mic=round(mic, 4), ref=round(ref, 4),
+                 ratio=round(ratio, 3), base=round(base, 3))
+        return ratio < self.opts.aec_echo_norm_ratio and not not_cancelling, ratio, not_cancelling
 
     async def _transcribe(self, utt_id: int, audio: np.ndarray, onset: float | None = None) -> None:
         loop = asyncio.get_running_loop()
@@ -612,13 +630,27 @@ class VoiceSession:
                     self._event("echo", f"{text.strip()!r} score={m.score:.2f}"
                                 + (f" post_pause_speech={self._post_pause_speech_ms:.0f}ms" if barge else ""))
             else:
-                # AEC on: never text similarity. Echo = a weak AEC residual relative to the far-end
-                # reference at the onset, or (barge-in) speech that stopped when playback paused.
-                low, ratio = self._aec_residual_low(onset)
-                if low or stopped:
+                # AEC on (R3-04): energy is ONE vote. Echo = low residual/mic AND (text matches what
+                # was just played OR speech stopped when playback paused). Fallback when AEC is not
+                # cancelling: AEC-off style text check, never vetoing an interrupt word.
+                low, ratio, not_cancelling = self._aec_votes(onset)
+                self.echo.note_playback(now)
+                m = self.echo.check(text, now, onset=onset, audible=True)
+                # speech that went on after playback paused is a user unless the text really matches
+                continued = barge and self._post_pause_speech_ms >= self.opts.echo_post_pause_min_speech_ms
+                tm = m.is_echo if continued else m.score >= self.opts.echo_weak_threshold
+                interrupt = starts_with_interrupt_word(text)
+                if low:
+                    echo_vote = tm or stopped
+                else:  # AEC left most of the signal: AEC-off style, an interrupt word always counts
+                    not_cancelling = True
+                    echo_vote = stopped or (m.is_echo and not interrupt)
+                if echo_vote:
                     reject = "echo"
-                    self._event("echo", f"{text.strip()!r} residual_ratio={ratio:.2f}"
-                                + (f" post_pause_speech={self._post_pause_speech_ms:.0f}ms" if barge else ""))
+                self._event("echo" if reject else "aec_votes",
+                            f"{text.strip()!r} residual_ratio={ratio:.2f} low={low} text={m.score:.2f}"
+                            f" not_cancelling={not_cancelling}"
+                            + (f" post_pause_speech={self._post_pause_speech_ms:.0f}ms" if barge else ""))
         audible_now = self._pause_t is not None or audible
         if self.sm.state is State.BARGE_CHECK:
             self._pause_t = None
