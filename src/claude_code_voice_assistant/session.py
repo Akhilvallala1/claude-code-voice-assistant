@@ -384,9 +384,15 @@ class VoiceSession:
                 self._ne_vad.reset()
             ne = self._lin.process(frame, ref)
             heard = self._ne_vad.is_speech(ne)  # fed every frame: keeps the VAD state continuous
-            ne_speech = (heard and self._lin.trusted
-                         and self.sm.state in (State.SPEAKING, State.THINKING, State.BARGE_CHECK)
-                         and self._lin.echo_ratio_db > self.opts.nearend_echo_ratio_db)
+            st = self.sm.state
+            # far end active: the residual must not be much weaker than the echo estimate. Paused
+            # barge-in check: only after the echo has left the mic (VAD restarted above). Far-end
+            # gaps otherwise (echo tail, status speech) are left to the AEC3 VAD as before.
+            ne_speech = heard and (
+                (self._lin.ref_active and self._lin.trusted
+                 and st in (State.SPEAKING, State.THINKING, State.BARGE_CHECK)
+                 and self._lin.echo_ratio_db > self.opts.nearend_echo_ratio_db)
+                or (st is State.BARGE_CHECK and self._ref_quiet_ms >= 200.0))
             speech = speech or ne_speech
         self._ring.append((now, clean, ne))
         if not isinstance(self.aec, NullEchoCanceller):
