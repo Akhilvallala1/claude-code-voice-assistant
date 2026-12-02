@@ -123,3 +123,33 @@ def test_per_frame_cost_is_small():
         lin.process(mic[k * FRAME : (k + 1) * FRAME], ref[k * FRAME : (k + 1) * FRAME])
     us = (time.perf_counter() - t0) / (k + 1) * 1e6
     assert us < 3000, f"{us:.0f} us per 10 ms frame"  # typically ~0.2 ms; generous for loaded CI
+
+
+def test_block_delay_tracker_follows_frame_steps() -> None:
+    """FIFO reference: the echo lag steps down by one 10 ms frame every 3 s (output vs mic clock).
+    With the tracker the model stays converged across the steps, pure echo stays well under THR."""
+    far = talker(12.0, 7, 120.0)
+    n = len(far)
+    mic = np.zeros(n, np.float32)
+    for k, lag_ms in enumerate((50, 40, 30, 20)):
+        s, e = k * 3 * SR, (k + 1) * 3 * SR
+        d = int(lag_ms * SR / 1000)
+        seg = np.zeros(e - s, np.float32)
+        src = far[max(0, s - d):e - d]
+        seg[len(seg) - len(src):] = src
+        mic[s:e] = 1.5 * seg
+    mic += 1e-3 * np.random.default_rng(1).standard_normal(n).astype(np.float32)
+
+    def leaks(track: bool) -> tuple[int, int]:
+        m = LinearEchoEstimator(track_delay=track)
+        hi = 0
+        for i in range(0, n - FRAME, FRAME):
+            m.process(mic[i:i + FRAME], far[i:i + FRAME])
+            if i >= 3 * SR and m.ref_active and m.trusted and m.echo_ratio_db > THR:
+                hi += 1
+        return hi, m.delay_shifts
+
+    off, _ = leaks(False)
+    on, shifts = leaks(True)
+    assert shifts >= 3
+    assert on < off / 2

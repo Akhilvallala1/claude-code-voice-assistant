@@ -31,7 +31,8 @@ FRAME = 160
 
 class LinearEchoEstimator:
     def __init__(self, taps_ms: float = 200.0, mu: float = 0.5, mu_fast: float = 1.0, fast_s: float = 2.0,
-                 smooth: float = 0.85, dt_coherence: float = 0.75, trust_s: float = 1.0, min_step: float = 0.1) -> None:
+                 smooth: float = 0.85, dt_coherence: float = 0.75, trust_s: float = 1.0, min_step: float = 0.1,
+                 track_delay: bool = True) -> None:
         n = FRAME
         self.n, self.m = n, 2 * n
         self.p = max(1, int(round(taps_ms / 10.0)))
@@ -56,6 +57,14 @@ class LinearEchoEstimator:
         self.adapted = 0  # frames adapted on far-end audio
         self.converged_frames = 0  # far-end frames with high mic/echo-estimate coherence
         self.ref_active = False
+        # bulk-delay tracker: with a FIFO reference the reference-to-echo lag moves in whole frames
+        # (10 ms every few seconds: output and mic clocks differ). The filter is also evaluated
+        # shifted by one block either way; when a shifted copy clearly predicts the mic better for a
+        # while, the filter is moved (exact for whole blocks), instead of re-learning for ~1 s.
+        self.track_delay = track_delay
+        self._shift_err = np.zeros(3)  # smoothed error power: shifted earlier, as is, shifted later
+        self._shift_frames = 0
+        self.delay_shifts = 0
 
     @property
     def trusted(self) -> bool:
@@ -79,6 +88,8 @@ class LinearEchoEstimator:
         self.X[0] = xf
         y = np.fft.irfft(np.einsum("pk,pk->k", self.W, self.X), self.m)[n:]
         e = d - y
+        if self.track_delay:
+            self._track_delay(d, e)
         self.ref_active = float(np.dot(r, r)) / n > 1e-7
         self._pe.append(float(np.dot(e, e)) / n)
         self._py.append(float(np.dot(y, y)) / n)
@@ -111,3 +122,28 @@ class LinearEchoEstimator:
             w[:, n:] = 0.0
             self.W = np.fft.rfft(w, axis=1)
         return e.astype(np.float32)
+
+    def _track_delay(self, d: np.ndarray, e: np.ndarray) -> None:
+        if not (self.ref_active and self.trusted):
+            self._shift_frames = 0
+            return
+        n = self.n
+        # echo now arrives one block EARLIER than the filter expects: use W[p+1] on X[p]
+        y_e = np.fft.irfft(np.einsum("pk,pk->k", self.W[1:], self.X[:-1]), self.m)[n:]
+        # one block LATER: W[p-1] on X[p]
+        y_l = np.fft.irfft(np.einsum("pk,pk->k", self.W[:-1], self.X[1:]), self.m)[n:]
+        pw = np.array([float(np.dot(r, r)) for r in (d - y_e, e, d - y_l)]) / n
+        self._shift_err = pw if self._shift_frames == 0 else 0.9 * self._shift_err + 0.1 * pw
+        self._shift_frames += 1
+        if self._shift_frames < 20:
+            return
+        i = int(np.argmin(self._shift_err))
+        if i != 1 and self._shift_err[i] < 0.5 * self._shift_err[1]:  # 3 dB better for ~200 ms
+            if i == 0:
+                self.W[:-1] = self.W[1:]
+                self.W[-1] = 0.0
+            else:
+                self.W[1:] = self.W[:-1].copy()
+                self.W[0] = 0.0
+            self.delay_shifts += 1
+            self._shift_frames = 0

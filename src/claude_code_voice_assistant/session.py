@@ -118,6 +118,10 @@ class SessionOptions:
     # weaker than the echo estimate (echo alone sits ~20-30 dB below it once the model has converged)
     aec_nearend: bool = True
     nearend_echo_ratio_db: float = -12.0
+    # R3-04: a barge-in candidate taken from the linear residual also keeps the residual speech run
+    # (near-end VAD, ungated) that led up to its onset, up to this long: at strong echo the gate
+    # opens late and the first words ("Stop, just tell me") would otherwise be lost
+    barge_ne_lookback_ms: float = 1500.0
     max_sentence_chars: int = 220
     show_latency: bool = False
     latency_log: Path | None = None
@@ -179,8 +183,9 @@ class VoiceSession:
         self.result = SessionResult(None, "")
         self._loop: asyncio.AbstractEventLoop | None = None
         self._frames: asyncio.Queue | None = None
-        ring_ms = self.opts.preroll_ms + self.opts.turn.max_onset_lookback_s * 1000 + 200
-        self._ring: deque[tuple[float, np.ndarray, np.ndarray]] = deque(maxlen=int(ring_ms / 10) + 2)
+        ring_ms = (self.opts.preroll_ms + self.opts.turn.max_onset_lookback_s * 1000 + 200
+                   + self.opts.barge_ne_lookback_ms)
+        self._ring: deque[tuple[float, np.ndarray, np.ndarray, bool]] = deque(maxlen=int(ring_ms / 10) + 2)
         # R3-04: linear echo model + its own VAD for near-end (quiet user) detection, AEC on only
         self._lin: LinearEchoEstimator | None = None
         self._ne_vad: VAD | None = None
@@ -374,6 +379,7 @@ class VoiceSession:
         speech = self.vad.is_speech(clean) if self.vad is not None else False
         ne = clean
         ne_speech = False
+        heard = False
         # R3-04: the reference stream is sample-aligned with the mic, so "the far end has been silent
         # for echo_post_pause_s" is known per frame even when frame processing lags behind capture
         self._ref_quiet_ms = self._ref_quiet_ms + self.opts.turn.frame_ms if _rms(ref) < 1e-4 else 0.0
@@ -394,7 +400,7 @@ class VoiceSession:
                  and self._lin.echo_ratio_db > self.opts.nearend_echo_ratio_db)
                 or (st is State.BARGE_CHECK and self._ref_quiet_ms >= 200.0))
             speech = speech or ne_speech
-        self._ring.append((now, clean, ne))
+        self._ring.append((now, clean, ne, heard))
         if not isinstance(self.aec, NullEchoCanceller):
             self._energy.append((now, _rms(clean), _rms(ref), bool(speech), _rms(frame), ne_speech))
         if (speech and self._pause_t is not None and self.sm.state is State.BARGE_CHECK
@@ -478,8 +484,15 @@ class VoiceSession:
                 # R3-04: a barge-in candidate is transcribed from the linear near-end estimate (AEC3's
                 # suppressor garbles a quiet user during double talk); after the pause it is the raw mic
                 self._cap_ne = self._lin is not None and self.sm.state is State.BARGE_CHECK
-                self._capture = [(r[2] if self._cap_ne else r[1]) for r in self._ring
-                                 if r[0] >= a.start_time - self.opts.preroll_ms / 1000.0 - 0.005]
+                t0 = a.start_time - self.opts.preroll_ms / 1000.0 - 0.005
+                if self._cap_ne:
+                    # extend back over the residual speech run that leads into the onset
+                    lim = t0 - self.opts.barge_ne_lookback_ms / 1000.0
+                    for r in reversed(self._ring):
+                        if r[0] < t0 and (r[0] < lim or not r[3]):
+                            break
+                        t0 = min(t0, r[0])
+                self._capture = [(r[2] if self._cap_ne else r[1]) for r in self._ring if r[0] >= t0]
                 se = self._stream_engine()
                 if se is not None:
                     self._stt_pool.submit(se.begin)
