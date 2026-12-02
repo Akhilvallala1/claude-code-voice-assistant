@@ -17,6 +17,7 @@ pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX process g
 
 FAKE = textwrap.dedent('''\
     import json, os, signal, sys, time
+    signal.signal(signal.SIGINT, signal.SIG_DFL)  # like `trap - INT`: never inherit SIG_IGN (R3-06)
     pidfile = os.environ["FAKE_CLAUDE_PIDFILE"]
     with open(pidfile, "w") as f:
         f.write(str(os.getpid()))

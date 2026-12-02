@@ -108,6 +108,11 @@ class _Turn:
 _POSIX = sys.platform != "win32"
 
 
+def _reset_sigint() -> None:
+    """Child-side: a background parent (nohup ... &) hands down SIGINT=SIG_IGN; restore it (R3-06)."""
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+
 def _signal_proc(p: asyncio.subprocess.Process, sig: int) -> None:
     """Send ``sig`` to the process group (POSIX) or the process (Windows)."""
     if p.returncode is not None:
@@ -201,6 +206,7 @@ class CliBrain(Brain):
                     *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                     stdin=asyncio.subprocess.DEVNULL, cwd=self.opts.cwd or None, env=env,
                     limit=16 * 1024 * 1024, start_new_session=_POSIX,
+                    preexec_fn=_reset_sigint if _POSIX else None,
                 )
             except FileNotFoundError:
                 yield TurnDone(self.session_id, "error", False, True, f"claude CLI not found: {self.opts.claude_cli}")
