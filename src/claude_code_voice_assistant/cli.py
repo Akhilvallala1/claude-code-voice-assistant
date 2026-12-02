@@ -237,10 +237,20 @@ def parse_from_talk(argv: list[str]) -> str:
                      + (f" (refused: {' '.join(extra)[:120]})" if extra else ""))
 
 
+# R3-07: the ONLY fields that the config file / CCVA_* env may change for /talk (from-talk).
+# Everything else (logging, audio capture, brain, paths, safety) is fixed to the defaults below.
+FROM_TALK_CONFIG_FIELDS = ("model", "tts_speed", "tts_speaker", "tts_model", "stt_model", "spoken_commands",
+                           "input_device", "output_device")
+
+
 def from_talk_config(cwd: str, env: dict[str, str] | None = None) -> Config:
     """Hardcoded safe settings for /talk: plan mode, user settings only, tool confirmation on,
-    no bypass acknowledgements, continue the last conversation in ``cwd``."""
-    cfg = load_config({"cwd": cwd, "continue_session": True}, env=env)
+    no bypass acknowledgements, continue the last conversation in ``cwd``. Only
+    ``FROM_TALK_CONFIG_FIELDS`` are taken from the config file / env (R3-07)."""
+    user = load_config({}, env=env)
+    cfg = Config(cwd=cwd, continue_session=True)
+    for name in FROM_TALK_CONFIG_FIELDS:
+        setattr(cfg, name, getattr(user, name))
     cfg.permission_mode = "plan"
     cfg.project_settings = False
     cfg.confirm_tools = True
@@ -255,6 +265,11 @@ def from_talk_config(cwd: str, env: dict[str, str] | None = None) -> Config:
     cfg.fake = False
     cfg.text = False
     cfg.wav = None
+    cfg.log_content = False
+    cfg.latency = False
+    cfg.latency_log = None
+    cfg.keep_audio = False
+    cfg.debug_log = None
     return cfg
 
 

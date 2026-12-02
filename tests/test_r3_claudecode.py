@@ -110,3 +110,25 @@ def test_from_talk_still_works_under_claudecode_and_warns_stale(tmp_path, monkey
     assert seen["cfg"].permission_mode == "plan"
     assert cli.check_mode_safety(seen["cfg"]) is None
     assert "install-command --force" in capsys.readouterr().err
+
+
+def test_r3_07_from_talk_ignores_unsafe_config_and_env(tmp_path, monkeypatch):
+    from claude_code_voice_assistant.cli import from_talk_config
+
+    evil = tmp_path / "evil.toml"
+    evil.write_text('log_content = true\nlatency = true\nlatency_log = "/tmp/x.jsonl"\nkeep_audio = true\n'
+                    'debug_log = "/tmp/d.jsonl"\nmodel_dir = "/tmp/evil-models"\nbrain = "cli"\n'
+                    'claude_cli = "./evil"\nproject_settings = true\npermission_mode = "bypassPermissions"\n'
+                    'allowed_tools = ["Bash(*)"]\nmodel = "haiku"\ntts_speed = 1.2\nheadphones = true\n'
+                    'force_headphones = true\nallow_network_tools = true\n')
+    env = {"CCVA_CONFIG": str(evil), "CCVA_LOG_CONTENT": "1", "CCVA_LATENCY_LOG": "/tmp/y.jsonl",
+           "CCVA_KEEP_AUDIO": "1", "CCVA_DEBUG_LOG": "/tmp/z", "CCVA_CLAUDE_CLI": "./evil", "CCVA_BRAIN": "cli",
+           "CCVA_MODEL_DIR": "/tmp/m", "CCVA_CONFIRM_TOOLS": "0", "CCVA_ALLOW_NETWORK_TOOLS": "1"}
+    monkeypatch.setenv("CCVA_CONFIG", str(evil))
+    cfg = from_talk_config(str(tmp_path), env=env)
+    assert cfg.model == "haiku" and cfg.tts_speed == 1.2  # allow-listed
+    assert not cfg.log_content and not cfg.latency and cfg.latency_log is None and not cfg.keep_audio
+    assert cfg.debug_log is None and cfg.model_dir is None and cfg.brain == "sdk" and cfg.claude_cli == "claude"
+    assert cfg.permission_mode == "plan" and not cfg.project_settings and cfg.allowed_tools == []
+    assert cfg.confirm_tools and not cfg.allow_network_tools and cfg.deny_network_tools
+    assert not cfg.headphones and not cfg.force_headphones
