@@ -122,13 +122,19 @@ def test_no_verbatim_flag():
     assert set(SlashMatch.__dataclass_fields__) == {"command", "needs_confirm", "reason", "prompt"}
 
 
-@pytest.mark.parametrize("text", [
-    "yes", "Yes.", "Yes, do it.", "yes do it", "confirm", "Go ahead.",
-    "Yes, sir.", "yes please", "Yes, do it please.",
-])
+@pytest.mark.parametrize("text", ["Yes, do it.", "yes do it", "Yes, do it please.", "yes, do it, please",
+                                  "yes do it please"])
 def test_confirmation(text):
     assert is_confirmation(text)
     assert not is_denial(text)
+
+
+@pytest.mark.parametrize("text", ["yes", "Yes.", "confirm", "Go ahead.", "Yes, sir.", "yes please", "yeah", "Yeah."])
+def test_r3_03_bare_yes_is_weak_not_confirmation(text):
+    from claude_code_voice_assistant.text.slash import is_weak_yes
+
+    assert not is_confirmation(text)
+    assert is_weak_yes(text)
 
 
 @pytest.mark.parametrize("text", [

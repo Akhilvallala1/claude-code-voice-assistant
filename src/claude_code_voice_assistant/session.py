@@ -23,7 +23,7 @@ from .speech.stt import STT, StreamingSTT
 from .speech.tts import TTS
 from .speech.vad import VAD
 from .text.echo import SpokenEchoGuard
-from .text.slash import SlashMatch, is_confirmation, is_denial, map_spoken_command
+from .text.slash import SlashMatch, is_confirmation, is_denial, is_weak_yes, map_spoken_command, risk_class
 from .text.splitter import SentenceSplitter
 from .text.spoken import SpokenTagParser, backup_speech, clean_spoken, speakable_tag
 from .text.tool_status import ToolStatusAnnouncer
@@ -403,6 +403,8 @@ class VoiceSession:
                 if fut is not None and not fut.done():
                     ans = await self._read_line(read_line)
                     if self._confirm is fut and not fut.done():
+                        if ans and is_weak_yes(ans):
+                            self._weak_yes_hint()
                         fut.set_result(bool(ans) and is_confirmation(ans or ""))
                     continue
                 await asyncio.sleep(0.02)
@@ -583,6 +585,8 @@ class VoiceSession:
         gate = gate_transcript(text, self.opts.turn.end_phrases, self.opts.turn.min_words, barge=in_check)
         slot = self._slot
         yes, no = (is_confirmation(text), is_denial(text)) if text.strip() else (False, False)
+        weak = bool(text.strip()) and slot is not None and is_weak_yes(text)
+        no = no or weak  # R3-03: a bare "yes"/"yeah"/"go ahead" cancels the pending question
         # an answer to a pending question that started after the question finished playing is
         # never echo-filtered and never needs an interrupt word (NF-01, NF-08)
         is_answer = slot is not None and (yes or no) and slot.answer_ok(onset)
@@ -630,6 +634,8 @@ class VoiceSession:
                 # the pending question takes the answer; nothing reaches Claude as a turn
                 slot.fut.set_result(yes)
                 self._say(f"  [{'confirmed' if yes else 'denied'}: {text.strip()!r}]")
+                if weak:
+                    self._weak_yes_hint()
                 reject = "confirmation"
         if (reject is None and slot is None and yes and self._expired_t is not None
                 and now - self._expired_t < 30.0):
@@ -648,7 +654,7 @@ class VoiceSession:
             reject = "confirmation"  # (only in LISTENING->THINKING can a command start)
             slash_answer = False
             if no:
-                self._resolve_slash(False)
+                self._resolve_slash(False, weak=weak)
         if slash_answer:
             acts = self.sm.on_transcript(text, now, gate=False)  # "yes" is a filler word otherwise
         else:
@@ -917,13 +923,20 @@ class VoiceSession:
         s = self._slot
         return s.slash if s is not None and s.kind == "slash" else None
 
-    def _resolve_slash(self, run: bool) -> None:
+    def _weak_yes_hint(self) -> None:
+        self._say("  [a bare 'yes' does not confirm; say 'yes, do it']")
+        self._enqueue_speech("Say yes, do it to confirm. Cancelled.", self._gen, status=True)
+
+    def _resolve_slash(self, run: bool, weak: bool = False) -> None:
         slot = self._slot
         if slot is None or slot.slash is None:
             return
         self._slot = None
         if run:
             self._run_command(slot.slash.prompt)
+        elif weak:
+            self._say("  [command cancelled]")
+            self._weak_yes_hint()
         else:
             self._say("  [command cancelled]")
             self._enqueue_speech("Okay, not running it.", self._gen, status=True)
@@ -950,8 +963,8 @@ class VoiceSession:
             if slot.answer_ok(onset) and is_confirmation(text):
                 self._resolve_slash(True)
                 return
-            if slot.answer_ok(onset) and is_denial(text):
-                self._resolve_slash(False)
+            if slot.answer_ok(onset) and (is_denial(text) or is_weak_yes(text)):
+                self._resolve_slash(False, weak=is_weak_yes(text))
                 self._handle(self.sm.on_reply_finished(self.clock()))
                 return
             self._clear_confirm("new turn")  # any other turn drops the pending command
@@ -974,8 +987,9 @@ class VoiceSession:
             slot.slash = m
             self._spawn(self._expire_slash(slot))
             name = m.command.lstrip("/")
-            self._say(f"  [confirm command: {m.command}] say 'yes' to run it")
-            self._enqueue_speech(f"Do you want to run the {name} command? Say yes to run it.", self._gen, status=True)
+            self._say(f"  [confirm command: {m.command}] say 'yes, do it' to run it, or 'no'")
+            self._enqueue_speech(f"Do you want to run the {name} command? Say yes, do it, or no.", self._gen,
+                                 status=True)
             self._handle(self.sm.on_reply_finished(self.clock()))
             return
         self._run_command(m.prompt)
@@ -1216,14 +1230,8 @@ class VoiceSession:
 
 
 def _tool_summary(name: str, inp: dict[str, Any]) -> str:
-    """One short speakable line: no paths, no command text (those are on screen)."""
-    if name == "Bash":
-        return "run a shell command"
-    if name in ("Write",):
-        return "create or overwrite a file"
-    if name in ("Edit", "MultiEdit", "NotebookEdit"):
-        return "edit a file"
-    return f"use the {name} tool"
+    """R3-03: a coarse spoken risk class: no paths, no command text (those are on screen)."""
+    return risk_class(name, inp)
 
 
 

@@ -187,11 +187,15 @@ def map_spoken_command(text: str, available: set[str] | None = None,
     return None
 
 
-# NF-04: only explicit phrases confirm a tool or a pending command. "okay", "sure", "yeah",
-# "yep", "yup" and "ok" NEVER do (a TV or a colleague says them all the time).
-_YES = frozenset({"yes", "yes do it", "confirm", "go ahead"})
-# light STT variants of the same phrase: "Yes, sir." (for "Yes."), "yes please", "yes, do it please"
-_YES_SUFFIX = frozenset({"please", "sir"})
+# NF-04 / R3-03: only the two-word phrase "yes, do it" confirms a tool or a pending command
+# (also "yes do it please"). A bare "yes" is too weak: STT turns "yeah" into "Yes", and anyone in
+# the room or a TV says it. Those weak yeses DENY (fail closed, with a spoken hint).
+_YES = frozenset({"yes do it"})
+_YES_SUFFIX = frozenset({"please"})
+_WEAK_YES = frozenset({
+    "yes", "yeah", "yep", "yup", "yes sir", "yes please", "yeah please", "go ahead", "confirm", "confirmed",
+    "yes go ahead", "do it", "sure", "yes yes", "yes confirm", "go for it", "yes sure",
+})
 _NO = {
     "no", "nope", "nah", "cancel", "stop", "dont", "do not", "never mind",
     "nevermind", "forget it", "abort", "dont do it", "do not do it", "dont run it",
@@ -226,10 +230,43 @@ def is_denial(text: str) -> bool:
 
 
 def is_confirmation(text: str) -> bool:
-    """The WHOLE utterance is one of "yes, do it" / "yes" / "confirm" / "go ahead"."""
+    """The WHOLE utterance is "yes, do it" (optionally followed by "please")."""
     if is_denial(text):
         return False
     words = _norm(text).split()
     while len(words) > 1 and words[-1] in _YES_SUFFIX:
         words = words[:-1]
     return " ".join(words) in _YES
+
+
+def is_weak_yes(text: str) -> bool:
+    """R3-03: a bare "yes" / "yeah" / "yes sir" / "go ahead" / "confirm": not a confirmation;
+    while a question is pending it cancels it (fail closed)."""
+    if is_confirmation(text) or is_denial(text):
+        return False
+    words = _norm(text).split()
+    while len(words) > 1 and words[-1] in {"please", "now", "thanks", "sir"}:
+        words = words[:-1]
+    return " ".join(words) in _WEAK_YES
+
+
+_RISK_PATTERNS: tuple[tuple[str, str], ...] = (
+    (r"\bgit\s+push\b", "git push"),
+    (r"(^|[;&|(\s])(rm|rmdir|shred|unlink)\s|\bfind\b.*\s-delete\b|\bgit\s+clean\b", "delete files"),
+    (r"\b(curl|wget|ssh|scp|sftp|rsync|nc|ncat|netcat|telnet|ftp)\b", "use the network"),
+    (r"\b(pip3?|pipx|uv\s+pip|npm|pnpm|yarn|brew|apt|apt-get|cargo|gem|go)\s+(install|add)\b", "install packages"),
+)
+
+
+def risk_class(tool_name: str, tool_input: dict[str, object] | None = None) -> str:
+    """R3-03: a coarse spoken risk class for a tool call. Never a path or the command text."""
+    if tool_name in ("WebFetch", "WebSearch") or tool_name.startswith("mcp__"):
+        return "use the network"
+    if tool_name in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
+        return "change files"
+    if tool_name == "Bash":
+        cmd = str((tool_input or {}).get("command", ""))
+        for pat, cls in _RISK_PATTERNS:
+            if re.search(pat, cmd):
+                return cls
+    return "run a command"

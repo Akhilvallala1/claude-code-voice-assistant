@@ -226,9 +226,9 @@ async def test_answer_must_start_after_its_question_played():
 
 # ------------------------------------------------------------------ NF-04 strict phrases + expiry
 def test_only_explicit_phrases_confirm():
-    for t in ("yes, do it", "yes", "confirm", "go ahead", "Yes, sir.", "yes please", "yes, do it please"):
+    for t in ("yes, do it", "yes, do it please", "Yes, do it, please."):
         assert is_confirmation(t), t
-    for t in ("yeah", "sure", "okay", "ok", "yep", "yup"):
+    for t in ("yeah", "sure", "okay", "ok", "yep", "yup", "yes", "confirm", "go ahead", "Yes, sir.", "yes please"):
         assert not is_confirmation(t), t
     assert is_denial("no") and not is_confirmation("no")
 

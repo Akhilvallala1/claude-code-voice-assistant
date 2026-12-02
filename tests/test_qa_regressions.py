@@ -242,7 +242,7 @@ async def test_ct13_bash_under_accept_edits_needs_spoken_yes():
                                          None])), 10)
     assert brain.log.count("tool:Bash:allow") == 1
     assert "tool:Edit:deny" in brain.log
-    assert any("wants to run a shell command" in x for x in s.result.spoken)
+    assert any("wants to run a command" in x for x in s.result.spoken)
     assert brain.sent == ["delete the build folder", "edit the readme please"]  # answers are not turns
 
 
@@ -298,8 +298,13 @@ async def test_slash_custom_command_needs_confirmation():
     brain2 = FakeBrain()
     brain2.slash_commands = ["danger"]
     s2, _ = text_session(brain2)
-    await asyncio.wait_for(s2.run(reader(["run danger", "yes", None])), 10)
+    await asyncio.wait_for(s2.run(reader(["run danger", "yes, do it", None])), 10)
     assert brain2.sent == ["/danger"]
+    brain3 = FakeBrain()  # R3-03: a bare "yes" cancels
+    brain3.slash_commands = ["danger"]
+    s3, _ = text_session(brain3)
+    await asyncio.wait_for(s3.run(reader(["run danger", "yes", None])), 10)
+    assert brain3.sent == [] and any("Say yes, do it to confirm" in x for x in s3.result.spoken)
 
 
 async def test_slash_clear_needs_confirmation_and_plain_requests_pass():
