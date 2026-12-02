@@ -15,3 +15,41 @@ def test_r3_08_send_carries_own_onset():
     sm2.state = State.LISTENING
     (a,) = [x for x in sm2.submit_text("hello there friend", 3.0) if isinstance(x, SendToBrain)]
     assert a.onset == 3.0
+
+
+async def test_r3_09_prompt_end_stays_none_if_generation_changed():
+    import asyncio
+
+    from claude_code_voice_assistant.brain import FakeBrain
+    from claude_code_voice_assistant.session import ConfirmSlot, SessionOptions, VoiceSession
+    from claude_code_voice_assistant.speech import FakeTTS
+    from test_r2_echo_confirm import LoopIO
+
+    aio = LoopIO(0.0)
+    s = VoiceSession(FakeBrain([]), aio, None, None, FakeTTS(16000), SessionOptions(warmup=False))
+    s._tts_q = asyncio.Queue()
+    slot = ConfirmSlot(1, "tool", 100.0)
+    s._slot = slot
+    s._tts_q.put_nowait(object())  # question still queued...
+    task = asyncio.ensure_future(s._mark_prompt_played(slot))
+    await asyncio.sleep(0.05)
+    s._gen += 1  # ...then the generation changes before it played
+    await asyncio.wait_for(task, 2)
+    assert slot.prompt_end is None and not slot.answer_ok(1e9)
+
+
+async def test_r3_09_no_fallback_to_asked_time():
+    import asyncio
+
+    from claude_code_voice_assistant.brain import FakeBrain
+    from claude_code_voice_assistant.session import ConfirmSlot, SessionOptions, VoiceSession
+    from claude_code_voice_assistant.speech import FakeTTS
+    from test_r2_echo_confirm import LoopIO
+
+    aio = LoopIO(0.0)
+    s = VoiceSession(FakeBrain([]), aio, None, None, FakeTTS(16000), SessionOptions(warmup=False))
+    s._tts_q = asyncio.Queue()
+    slot = ConfirmSlot(1, "tool", s.clock() + 100.0)  # asked after anything that ever played
+    s._slot = slot
+    await asyncio.wait_for(s._mark_prompt_played(slot), 2)
+    assert slot.prompt_end is None

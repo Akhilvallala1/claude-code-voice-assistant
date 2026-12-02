@@ -887,9 +887,16 @@ class VoiceSession:
             await asyncio.sleep(0.01)
         if self._slot is not slot:
             return
+        if gen != self._gen:
+            # R3-09: the reply generation changed: this question's audio may never have played.
+            # Leave prompt_end None, so no answer counts (the slot expires and denies).
+            self.dbg("confirm_prompt_not_played", id=slot.id)
+            return
         last = getattr(pb, "last_played_time", None) if pb is not None else None
-        end = max(last, slot.asked_t) if isinstance(last, (int, float)) else self.clock()
-        slot.prompt_end = end
+        if not isinstance(last, (int, float)) or last < slot.asked_t:
+            self.dbg("confirm_prompt_not_played", id=slot.id)
+            return  # nothing played since the question was asked: never fall back to asked_t
+        slot.prompt_end = last
         self.dbg("confirm_prompt_played", id=slot.id)
 
     def _clear_confirm(self, why: str) -> None:
