@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.4 (unreleased)
+
+QA round 3 (b32127b) fixes:
+
+- R3-01: inside Claude Code (`CLAUDECODE` set) `claude-talk talk` is refused entirely (exit 2, points to `from-talk --cwd <dir>`). `check_mode_safety` also bans `--brain cli`, a non-default `--claude-cli`, `--allowed-tools`, `--disallowed-tools`, `--resume` and `--allow-network-tools` there. `talk`, `from-talk`, `doctor` and `install-command` warn about an installed `talk.md` (in `~/.claude/commands`, `./.claude/commands` or the cwd's) that differs from this version's; `install-command` does not overwrite it without `--force`.
+- R3-02: `/talk` (`from-talk`) disables WebFetch and WebSearch (`disallowed_tools`) and the PreToolUse hook denies every network tool including `mcp__*`. In plain `talk` plan mode the hook asks before WebFetch/WebSearch/MCP ("Claude wants to use the network."); `--allow-network-tools` skips that (refused inside Claude Code). WebSearch is no longer treated as read-only.
+- R3-03: only "yes, do it" (optionally "please") confirms a tool or a slash command. A bare "yes", "yeah", "yes sir", "go ahead" or "confirm" cancels with "Say yes, do it to confirm. Cancelled." The question names a coarse risk class (delete files, use the network, git push, install packages, change files, run a command), never a path or the command.
+- R3-04: AEC on: the echo decision no longer vetoes on energy alone. The residual is normalised by the pre-AEC mic energy and is one vote: echo needs low residual AND a text match (strong if speech continued after the pause) or the post-pause stop signal. When AEC is not cancelling, AEC-off style text checks apply, never vetoing an interrupt word.
+- R3-05: AEC off: speech that starts after a 180 ms or longer silence gap past the last played frame is the user, even if it repeats Claude's words.
+- R3-06: the `claude -p` child gets SIGINT reset to default (a background parent hands down SIG_IGN).
+- R3-07: `from-talk` takes only model, TTS/STT model and voice settings, spoken commands and audio devices from config/env. Content logging, latency log, kept audio and debug log are forced off.
+- R3-08: slash answers are checked against their own utterance's onset. R3-09: a confirmation question that never played accepts no answer.
+- R3-10: user and project custom commands are scanned for shadows of built-ins (e.g. a user `review.md`); such a command needs confirmation.
+- R3-11: CI permissions `contents: read`, 20 min timeouts, SHA-pinned actions, concurrency with cancel-in-progress, push builds only on main.
+- R3-12: tests for the above. R3-13: AEC off, an interrupt word in the first five words of a barge-in counts and the echo prefix before it is dropped.
+- CT-08 (8 s hang on macOS) is still OPEN: it needs a Mac run with `--debug-log`.
+
 ## 0.1.3 (unreleased)
 
 QA round 2 (b763910) fixes:
