@@ -205,7 +205,6 @@ class VoiceSession:
         self._confirm_lock = asyncio.Lock()
         self._expired_t: float | None = None
         self._cur_onset: float | None = None
-        self._last_onset: float | None = None
         # AEC on: (time, residual rms, reference rms, vad speech, raw mic rms) per frame
         self._energy: deque[tuple[float, float, float, bool, float]] = deque(maxlen=3000)
         self._tool_cue_given = False
@@ -419,7 +418,6 @@ class VoiceSession:
                 return
             self.latency.new_turn()
             now = self.clock()
-            self._last_onset = now
             self.latency.mark("speech_end", now)
             self.latency.mark("stt_done", now)
             self.result.transcripts.append(line.strip())
@@ -481,7 +479,7 @@ class VoiceSession:
                     self.latency.mark("speech_end", self._barge_end_t)
                     self.latency.mark("stt_done")
                     self._barge_end_t = None
-                self._send_or_command(a.text)
+                self._send_or_command(a.text, a.onset)
             elif isinstance(a, Cancelled):
                 self._event("cancelled")
                 self.dbg("cancelled")
@@ -597,7 +595,6 @@ class VoiceSession:
         self.latency.mark("stt_done")
         now = self.clock()
         onset = now if onset is None else onset
-        self._last_onset = onset
         reject = None
         in_check = self.sm.state is State.BARGE_CHECK
         gate = gate_transcript(text, self.opts.turn.end_phrases, self.opts.turn.min_words, barge=in_check)
@@ -688,9 +685,9 @@ class VoiceSession:
             if no:
                 self._resolve_slash(False, weak=weak)
         if slash_answer:
-            acts = self.sm.on_transcript(text, now, gate=False)  # "yes" is a filler word otherwise
+            acts = self.sm.on_transcript(text, now, gate=False, onset=onset)  # "yes" is a filler word otherwise
         else:
-            acts = self.sm.on_transcript(text, now, reject=reject)
+            acts = self.sm.on_transcript(text, now, reject=reject, onset=onset)
         t = text.strip()
         rej = next((a for a in acts if isinstance(a, UtteranceDiscarded)), None)
         if rej is not None:
@@ -986,12 +983,12 @@ class VoiceSession:
             await asyncio.sleep(0.05)
 
     # ------------------------------------------------------------------ reply
-    def _send_or_command(self, text: str) -> None:
+    def _send_or_command(self, text: str, onset: float | None = None) -> None:
         """Spoken slash commands: a fixed read-only allow-list runs directly, anything else needs a
         spoken confirmation (CT/section D). Plain requests go to Claude unchanged."""
         slot = self._slot
         if slot is not None and slot.kind == "slash":
-            onset = self._last_onset if self._last_onset is not None else self.clock()
+            onset = onset if onset is not None else self.clock()  # R3-08: this utterance's own onset
             if slot.answer_ok(onset) and is_confirmation(text):
                 self._resolve_slash(True)
                 return

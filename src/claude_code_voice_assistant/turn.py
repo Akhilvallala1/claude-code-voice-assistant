@@ -75,6 +75,7 @@ class UtteranceDiscarded(Action):
 @dataclass(frozen=True)
 class SendToBrain(Action):
     text: str
+    onset: float | None = None  # R3-08: speech onset of THIS utterance (answer timing checks)
 
 
 @dataclass(frozen=True)
@@ -260,6 +261,7 @@ class TurnStateMachine:
     _barge_prev: State | None = None  # state to return to if the barge-in candidate is rejected
     _barge_ended: bool = False
     _barge_text: str | None = None  # accepted barge-in transcript, sent once the brain has drained
+    _barge_onset: float | None = None
     _reply_done_in_check: bool = False
     _cluster_start_t: float | None = None
     # THINKING but STT for the user's utterance has not returned yet (no SendToBrain fired):
@@ -437,7 +439,8 @@ class TurnStateMachine:
         self._go(State.BARGE_CHECK, now)
         return [PausePlayback(), UtteranceStarted(start)]
 
-    def _barge_transcript(self, text: str, now: float, reject: str | None = None) -> list[Action]:
+    def _barge_transcript(self, text: str, now: float, reject: str | None = None,
+                          onset: float | None = None) -> list[Action]:
         """Phase 2: the candidate's transcript decides between interrupting and resuming."""
         t = text.strip()
         reason = reject or gate_transcript(t, self.cfg.end_phrases, self.cfg.min_words, barge=True,
@@ -464,6 +467,7 @@ class TurnStateMachine:
             self._barge_cancel = True
             return [StopPlayback(), InterruptBrain(carry_ok=False)]
         self._barge_text = t
+        self._barge_onset = onset
         return [StopPlayback(), InterruptBrain(carry_ok=not starts_with_interrupt_word(t))]
 
     # -- runtime callbacks -------------------------------------------------
@@ -472,16 +476,17 @@ class TurnStateMachine:
         if self.state is State.IDLE:
             return []
         self._go(State.THINKING, now)
-        return self.on_transcript(text, now, gate=False)
+        return self.on_transcript(text, now, gate=False, onset=now)
 
-    def on_transcript(self, text: str, now: float, gate: bool = True, reject: str | None = None) -> list[Action]:
+    def on_transcript(self, text: str, now: float, gate: bool = True, reject: str | None = None,
+                      onset: float | None = None) -> list[Action]:
         """Result of STT for the utterance released by UtteranceEnded.
 
         ``reject``: the runtime already decided this transcript is not a turn (e.g. "echo" of
         Claude's own speech); it takes the same path as a filler-gate rejection."""
         self._last_activity_t = now
         if self.state is State.BARGE_CHECK:
-            return self._barge_transcript(text, now, reject)
+            return self._barge_transcript(text, now, reject, onset)
         if self.state is not State.THINKING:
             return []
         self._awaiting_transcript = False
@@ -499,7 +504,7 @@ class TurnStateMachine:
             self._go(State.IDLE, now)
             return [EndSession("end_phrase")]
         self._reply_audio_t = None
-        return [SendToBrain(t)]
+        return [SendToBrain(t, onset)]
 
     def on_playback_started(self, now: float) -> list[Action]:
         if self.state is State.BARGE_CHECK:
@@ -542,11 +547,12 @@ class TurnStateMachine:
             return [Cancelled("stop")]
         if self._barge_text is not None:
             text, self._barge_text = self._barge_text, None
+            onset, self._barge_onset = self._barge_onset, None
             self._pending_end = None
             self._reset_runs()
             self._reply_audio_t = None
             self._go(State.THINKING, now)
-            return [SendToBrain(text)]
+            return [SendToBrain(text, onset)]
         if self._pending_end is not None:
             end = self._pending_end
             self._pending_end = None
