@@ -58,6 +58,8 @@ class BrainOptions:
     require_confirm: bool = False
 
 
+FROM_TALK_DISALLOWED_TOOLS: tuple[str, ...] = ()
+
 # NF-07: every tool is confirmed by voice outside plan mode EXCEPT these read-only ones
 READ_ONLY_TOOLS = frozenset({"Read", "Grep", "Glob", "LS", "WebSearch", "TodoWrite", "NotebookRead"})
 

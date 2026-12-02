@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
+from .brain.base import FROM_TALK_DISALLOWED_TOOLS
 from .config import PERMISSION_MODES, Config, load_config, turn_timing
 from .models import REGISTRY, ModelError, ModelManager, cache_dir
 
@@ -259,14 +260,22 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as e:
             print(f"claude-talk: error: {e}", file=sys.stderr)
             return 2
+        warn_stale_commands(cwd)
         try:
             return cmd_talk(from_talk_config(cwd))
         except (ValueError, ModelError, AudioSetupError) as e:
             print(f"claude-talk: error: {e}", file=sys.stderr)
             return 2
     ns = parse(argv)
+    if ns.command == "talk" and os.environ.get("CLAUDECODE"):
+        # R3-01: inside Claude Code only the fixed `from-talk --cwd DIR` entry is allowed
+        print("claude-talk: error: `claude-talk talk` is refused inside Claude Code (CLAUDECODE is set); "
+              "use `claude-talk from-talk --cwd <dir>` (or run `claude-talk talk` in your own terminal)",
+              file=sys.stderr)
+        return 2
     try:
         if ns.command == "talk":
+            warn_stale_commands(getattr(ns, "cwd", None))
             return cmd_talk(config_from_args(ns))
         if ns.command == "models":
             return cmd_models(ns)
@@ -446,6 +455,9 @@ def _doctor_lines(model_dir: str | None) -> list[tuple[str, str, str]]:
             f"{', '.join(ps.get('files', []))} define {what}; "
             + ("LOADED (--project-settings): hooks run on every prompt, even in plan mode" if cfg.project_settings
                else "ignored by claude-talk (use --project-settings to load them)"))
+    stale = stale_command_files(cfg.cwd)
+    for f in stale:
+        add("warn", "/talk command", stale_warning(f))
     pm = cfg.permission_mode
     add("ok" if pm in ("plan", "default") else "warn", "permission mode",
         pm + ("" if pm in ("plan", "default") else ": Claude may change files/run commands from voice requests"))
@@ -465,6 +477,52 @@ def command_source_text() -> str:
     return resources.files("claude_code_voice_assistant").joinpath("data/talk.md").read_text(encoding="utf-8")
 
 
+def command_dirs(cwd: str | None = None) -> list[Path]:
+    """Where Claude Code looks for /talk: the user dir (HOME-relative, so tests can redirect HOME),
+    ./.claude/commands and <cwd>/.claude/commands."""
+    out: list[Path] = []
+    for d in (Path(os.path.expanduser("~")) / ".claude" / "commands", Path.cwd() / ".claude" / "commands",
+              (Path(cwd).expanduser() / ".claude" / "commands") if cwd else None):
+        if d is None:
+            continue
+        try:
+            r = d.resolve()
+        except OSError:
+            r = d
+        if r not in out:
+            out.append(r)
+    return out
+
+
+def stale_command_files(cwd: str | None = None) -> list[Path]:
+    """R3-01: installed talk.md files that differ from the packaged one (e.g. a 0.1.0-0.1.2 talk.md
+    that pre-approves `claude-talk talk --cwd:*` or `claude-talk:*`)."""
+    try:
+        want = command_source_text()
+    except OSError:
+        return []
+    stale = []
+    for d in command_dirs(cwd):
+        f = d / "talk.md"
+        try:
+            if f.is_file() and f.read_text(encoding="utf-8") != want:
+                stale.append(f)
+        except OSError:
+            continue
+    return stale
+
+
+def stale_warning(f: Path) -> str:
+    return (f"{f} differs from this claude-talk version's /talk command (it may pre-approve unsafe flags); "
+            "update it with `claude-talk install-command --force`"
+            + ("" if f.parent == command_dirs()[0] else " --project (run in that project)"))
+
+
+def warn_stale_commands(cwd: str | None) -> None:
+    for f in stale_command_files(cwd):
+        print(f"[claude-talk] WARNING: {stale_warning(f)}", file=sys.stderr)
+
+
 def cmd_install_command(ns: argparse.Namespace) -> int:
     if ns.dest is not None:
         dest_dir = ns.dest
@@ -475,12 +533,17 @@ def cmd_install_command(ns: argparse.Namespace) -> int:
     dest = dest_dir / "talk.md"
     text = command_source_text()
     if dest.exists() and dest.read_text(encoding="utf-8") != text and not ns.force:
-        print(f"{dest} exists and differs; re-run with --force to overwrite", file=sys.stderr)
+        print(f"{dest} exists and differs from this version's /talk command (an older talk.md may "
+              "pre-approve unsafe flags). Not overwriting it; re-run with `claude-talk install-command --force` "
+              "to replace it", file=sys.stderr)
         return 1
     dest_dir.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(".md.tmp")
     tmp.write_text(text, encoding="utf-8")
     os.replace(tmp, dest)
+    for f in stale_command_files():
+        if f != dest.resolve():
+            print(f"WARNING: {stale_warning(f)}", file=sys.stderr)
     print(f"installed /talk -> {dest}")
     print("In Claude Code, type /talk to start a spoken session.")
     return 0
@@ -694,6 +757,12 @@ def check_mode_safety(cfg: Config, env: dict[str, str] | None = None) -> str | N
             ("--allow-unsafe-mode-from-talk", cfg.allow_unsafe_mode_from_talk),
             ("--i-understand-voice-risk", cfg.i_understand_voice_risk),
             (f"--permission-mode {pm}", pm != "plan"),
+            # R3-01: defense in depth for any path that reuses this check under CLAUDECODE
+            (f"--brain {cfg.brain}", cfg.brain != "sdk"),
+            ("--claude-cli", cfg.claude_cli != "claude"),
+            ("--allowed-tools", bool(cfg.allowed_tools)),
+            ("--disallowed-tools", list(cfg.disallowed_tools or []) not in ([], list(FROM_TALK_DISALLOWED_TOOLS))),
+            ("--resume", bool(cfg.resume)),
         ) if on]
         if banned:
             return (f"claude-talk: refusing {', '.join(banned)} when started from inside Claude Code (/talk); "

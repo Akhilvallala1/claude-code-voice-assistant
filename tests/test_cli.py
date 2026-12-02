@@ -148,4 +148,5 @@ def test_cli_claudecode_refuses_bypass_flags(tmp_path):
                   ["--permission-mode", "acceptEdits", "--allow-unsafe-mode-from-talk"]):
         r = _run_cli(["talk", "--text", "--no-config", "--cwd", str(tmp_path), *flags], {"CLAUDECODE": "1"})
         assert r.returncode != 0, flags
-        assert "refusing" in r.stderr and r.stderr.strip().count("\n") == 0, (flags, r.stderr)
+        assert r.returncode == 2 and "from-talk --cwd" in r.stderr, (flags, r.stderr)
+        assert r.stderr.strip().count("\n") == 0, (flags, r.stderr)
