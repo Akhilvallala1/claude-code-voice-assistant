@@ -43,8 +43,10 @@ from .turn import (
     UtteranceEnded,
     UtteranceStarted,
     gate_transcript,
+    interrupt_word_index,
     is_end_phrase,
     starts_with_interrupt_word,
+    strip_before_interrupt_word,
 )
 
 
@@ -96,6 +98,7 @@ class SessionOptions:
     echo_guard: bool = True  # reject transcripts that match Claude's own recent speech
     echo_window_s: float = 30.0
     echo_tail_s: float = 0.7  # onset this long after the last played frame can still be echo
+    echo_user_gap_s: float = 0.18  # R3-05 (AEC off): a silence gap this long before the onset = the user
     # AEC on: echo iff the residual around the onset is this weak relative to the far-end reference
     aec_echo_ratio: float = 0.15  # legacy residual/reference ratio (logged only since R3-04)
     # R3-04: residual / pre-AEC mic energy during the utterance: echo-only speech is mostly removed
@@ -622,7 +625,13 @@ class VoiceSession:
             if isinstance(self.aec, NullEchoCanceller):
                 self.echo.note_playback(now)
                 m = self.echo.check(text, now, onset=onset, audible=True)
-                if m.is_echo or stopped:
+                lp = getattr(self.audio.playback, "last_played_time", None) if self.audio is not None else None
+                # R3-05: VAD heard a silence gap after the last played frame before this onset: the user
+                gap_user = (isinstance(lp, (int, float)) and not getattr(self.audio.playback, "is_playing", False)
+                            and onset - lp >= self.opts.echo_user_gap_s)
+                # R3-13: an interrupt word early in the transcript is the user ("...one stop just tell me")
+                early_int = barge and interrupt_word_index(text) is not None
+                if (m.is_echo and not gap_user and not early_int) or stopped:
                     reject = "echo"
                     self._event("echo", f"{text.strip()!r} score={m.score:.2f}"
                                 + (f" post_pause_speech={self._post_pause_speech_ms:.0f}ms" if barge else ""))
@@ -652,7 +661,7 @@ class VoiceSession:
         if self.sm.state is State.BARGE_CHECK:
             self._pause_t = None
         if (reject is None and in_check and gate is None and self._no_aec and audible_now and text.strip()
-                and not is_answer and not starts_with_interrupt_word(text)
+                and not is_answer and interrupt_word_index(text) is None
                 and not is_end_phrase(text, self.opts.turn.end_phrases)):
             # CT-01: no AEC and Claude was audible: only "stop, ..." style barge-ins interrupt
             reject = "no_interrupt_word"
@@ -687,6 +696,8 @@ class VoiceSession:
         if slash_answer:
             acts = self.sm.on_transcript(text, now, gate=False, onset=onset)  # "yes" is a filler word otherwise
         else:
+            if reject is None and in_check and self._no_aec:
+                text = strip_before_interrupt_word(text)  # R3-13: drop a leaked echo prefix
             acts = self.sm.on_transcript(text, now, reject=reject, onset=onset)
         t = text.strip()
         rej = next((a for a in acts if isinstance(a, UtteranceDiscarded)), None)

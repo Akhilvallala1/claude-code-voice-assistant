@@ -72,3 +72,61 @@ def test_r3_10_user_command_dir_shadows_review(tmp_path, monkeypatch):
     m = map_spoken_command("run review", None, shadowed=names)
     assert m is not None and m.command == "/review" and m.needs_confirm
     assert not map_spoken_command("run review", None).needs_confirm
+
+
+async def test_r3_05_quick_reply_repeating_claude_after_gap_is_sent():
+    import asyncio
+
+    from claude_code_voice_assistant.brain import FakeBrain, FakeReply
+    from test_r2_echo_confirm import run_with, speech, voice_session, wait_for, wait_quiet
+
+    offer = "I found three failing tests in calc. Do you want me to run the tests now?"
+    brain = FakeBrain([FakeReply(["<spoken>", offer, "</spoken>"]),
+                       FakeReply(["<spoken>Running them now.</spoken>"])], delay_s=0.02)
+    s, aio = voice_session(brain, ["check the tests", "Yes, run the tests now."])
+
+    async def driver():
+        aio.inject(speech(0.6))
+        await wait_for(lambda: s._replies_finished >= 1)
+        await wait_quiet(aio, 0.3)
+        aio.inject(speech(0.9))
+        await wait_for(lambda: len(brain.sent) >= 2)
+        await asyncio.sleep(0.2)
+
+    res = await run_with(s, driver)
+    aio.stop()
+    assert brain.sent == ["check the tests", "Yes, run the tests now."], res.rejected
+
+
+async def test_r3_13_interrupt_word_inside_leaked_echo_interrupts():
+    import asyncio
+
+    from claude_code_voice_assistant.brain import FakeBrain, FakeReply
+    from test_r2_echo_confirm import run_with, speech, voice_session, wait_for
+
+    said = " ".join(f"Part {n}: I looked at the project and found one small Python file and read the main "
+                    "function that adds two numbers and returns the result." for n in ("one", "two", "three"))
+    brain = FakeBrain([FakeReply(["<spoken>", said, "</spoken>"]),
+                       FakeReply(["<spoken>Three files.</spoken>"])], delay_s=0.02)
+    qa = "Click that found one stop just tell me how many files"
+    s, aio = voice_session(brain, ["tell me about the project", qa], gain=0.0)
+
+    async def driver():
+        aio.inject(speech(0.6))
+        await wait_for(lambda: aio.playback.is_playing)
+        await asyncio.sleep(0.6)
+        aio.inject(speech(1.2))
+        await wait_for(lambda: len(brain.sent) >= 2, 20)
+        await asyncio.sleep(0.2)
+
+    res = await run_with(s, driver)
+    aio.stop()
+    assert brain.sent == ["tell me about the project", "stop just tell me how many files"], (res.rejected, res.events)
+
+
+def test_r3_13_interrupt_word_position():
+    from claude_code_voice_assistant.turn import interrupt_word_index
+
+    assert interrupt_word_index("Click that found one stop just tell me how many files") == 4
+    assert interrupt_word_index("I looked at the project") is None
+    assert interrupt_word_index("one two three four five stop") is None

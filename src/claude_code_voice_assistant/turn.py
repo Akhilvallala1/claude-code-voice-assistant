@@ -162,6 +162,37 @@ def starts_with_interrupt_word(text: str) -> bool:
     return bool(w) and (w[0] in INTERRUPT_WORDS or " ".join(w[:2]) in ("never mind", "hold on"))
 
 
+# R3-13: words that still mean "interrupt" when they are not the first word (no "no"/"actually")
+_EARLY_INTERRUPT = frozenset({"stop", "wait", "cancel", "pause", "halt", "enough", "quiet", "shush"})
+
+
+def interrupt_word_index(text: str, max_words: int = 5) -> int | None:
+    """Index of an interrupt word among the first ``max_words`` words ("...found one stop just
+    tell me" -> 3), or None. Position 0 accepts every interrupt word."""
+    w = _words(text)
+    if starts_with_interrupt_word(text):
+        return 0
+    for i, x in enumerate(w[:max_words]):
+        if x in _EARLY_INTERRUPT or " ".join(w[i:i + 2]) in ("never mind", "hold on"):
+            return i
+    return None
+
+
+def strip_before_interrupt_word(text: str, max_words: int = 5) -> str:
+    """Drop an echo prefix before an early interrupt word (keeps the original spelling)."""
+    i = interrupt_word_index(text, max_words)
+    if not i:
+        return text
+    toks = text.split()
+    seen = 0
+    for j, tok in enumerate(toks):
+        if _words(tok):
+            if seen == i:
+                return " ".join(toks[j:])
+            seen += len(_words(tok))
+    return text
+
+
 def is_cancel_intent(text: str) -> bool:
     """"Stop." / "Cancel that" / "No wait" / "Never mind" / "Hold on": a short utterance that only
     asks Claude to stop. Longer ones ("stop, just tell me how many files") are a new request."""
