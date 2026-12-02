@@ -17,6 +17,7 @@ import numpy as np
 
 from .audio.aec import FRAME, SR, EchoCanceller, NullEchoCanceller, ReferenceBuffer
 from .audio.gain import normalize_gain
+from .audio.nearend import LinearEchoEstimator
 from .brain.base import READ_ONLY_TOOLS, Brain, ConfirmGate, TextDelta, ToolUse, TurnDone
 from .latency import DebugLog, LatencyTracker
 from .speech.stt import STT, StreamingSTT
@@ -112,6 +113,11 @@ class SessionOptions:
     echo_post_pause_s: float = 0.4
     echo_post_pause_min_speech_ms: float = 100.0
     echo_weak_threshold: float = 0.4
+    # R3-04: AEC on, a linear echo model runs next to AEC3. During playback, a frame is near-end speech
+    # if a second VAD hears speech in (mic - linear echo estimate) and that residual is not much
+    # weaker than the echo estimate (echo alone sits ~20-30 dB below it once the model has converged)
+    aec_nearend: bool = True
+    nearend_echo_ratio_db: float = -12.0
     max_sentence_chars: int = 220
     show_latency: bool = False
     latency_log: Path | None = None
@@ -174,7 +180,15 @@ class VoiceSession:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._frames: asyncio.Queue | None = None
         ring_ms = self.opts.preroll_ms + self.opts.turn.max_onset_lookback_s * 1000 + 200
-        self._ring: deque[tuple[float, np.ndarray]] = deque(maxlen=int(ring_ms / 10) + 2)
+        self._ring: deque[tuple[float, np.ndarray, np.ndarray]] = deque(maxlen=int(ring_ms / 10) + 2)
+        # R3-04: linear echo model + its own VAD for near-end (quiet user) detection, AEC on only
+        self._lin: LinearEchoEstimator | None = None
+        self._ne_vad: VAD | None = None
+        clone = getattr(vad, "clone", None)
+        if self.opts.aec_nearend and not isinstance(self.aec, NullEchoCanceller) and callable(clone):
+            self._lin = LinearEchoEstimator()
+            self._ne_vad = clone()
+        self._cap_ne = False  # this capture uses the near-end estimate (barge-in candidate)
         self._capture: list[np.ndarray] | None = None
         self._utt_id = 0
         self._gen = 0  # playback generation; bump to discard queued/in-flight speech
@@ -198,6 +212,7 @@ class VoiceSession:
         self._turn_spoken: list[str] = []  # normalized sentences enqueued in the current reply
         self._pause_t: float | None = None
         self._post_pause_speech_ms = 0.0
+        self._ref_quiet_ms = 0.0
         self.frames_dropped = 0
         self._capture_speech_ms = 0.0
         self._last_brain_event_t: float | None = None
@@ -208,8 +223,8 @@ class VoiceSession:
         self._confirm_lock = asyncio.Lock()
         self._expired_t: float | None = None
         self._cur_onset: float | None = None
-        # AEC on: (time, residual rms, reference rms, vad speech, raw mic rms) per frame
-        self._energy: deque[tuple[float, float, float, bool, float]] = deque(maxlen=3000)
+        # AEC on: (time, residual rms, reference rms, vad speech, raw mic rms, near-end speech) per frame
+        self._energy: deque[tuple[float, float, float, bool, float, bool]] = deque(maxlen=3000)
         self._tool_cue_given = False
         self._bg_tasks: set[asyncio.Future] = set()
         self.echo = SpokenEchoGuard(self.opts.echo_window_s, self.opts.echo_tail_s, self.opts.echo_threshold, clock)
@@ -357,19 +372,41 @@ class VoiceSession:
         ref = self.reference.pop_frame(t_adc) if self.reference is not None else np.zeros(FRAME, np.float32)
         clean = self.aec.process(frame, ref)
         speech = self.vad.is_speech(clean) if self.vad is not None else False
-        self._ring.append((now, clean))
+        ne = clean
+        ne_speech = False
+        # R3-04: the reference stream is sample-aligned with the mic, so "the far end has been silent
+        # for echo_post_pause_s" is known per frame even when frame processing lags behind capture
+        self._ref_quiet_ms = self._ref_quiet_ms + self.opts.turn.frame_ms if _rms(ref) < 1e-4 else 0.0
+        if self._lin is not None and self._ne_vad is not None:
+            if self.sm.state is State.BARGE_CHECK and self._ref_quiet_ms == 200.0:
+                # the echo has left the mic: restart the near-end VAD so its hangover from the echo
+                # (Silero holds "speech" for a few hundred ms) is not counted as post-pause speech
+                self._ne_vad.reset()
+            ne = self._lin.process(frame, ref)
+            heard = self._ne_vad.is_speech(ne)  # fed every frame: keeps the VAD state continuous
+            ne_speech = (heard and self._lin.trusted
+                         and self.sm.state in (State.SPEAKING, State.THINKING, State.BARGE_CHECK)
+                         and self._lin.echo_ratio_db > self.opts.nearend_echo_ratio_db)
+            speech = speech or ne_speech
+        self._ring.append((now, clean, ne))
         if not isinstance(self.aec, NullEchoCanceller):
-            self._energy.append((now, _rms(clean), _rms(ref), bool(speech), _rms(frame)))
+            self._energy.append((now, _rms(clean), _rms(ref), bool(speech), _rms(frame), ne_speech))
         if (speech and self._pause_t is not None and self.sm.state is State.BARGE_CHECK
-                and now >= self._pause_t + self.opts.echo_post_pause_s):
+                and now >= self._pause_t + self.opts.echo_post_pause_s
+                and (isinstance(self.aec, NullEchoCanceller) or self.reference is None
+                     or self._ref_quiet_ms >= 1000.0 * self.opts.echo_post_pause_s)):
             self._post_pause_speech_ms += self.opts.turn.frame_ms
+            if self.dbg:
+                self.dbg("post_pause_speech", ne=ne_speech, ref_quiet_ms=self._ref_quiet_ms,
+                         mic=round(_rms(frame), 4), clean=round(_rms(clean), 4))
         if self._capture is not None and self.sm.capturing:
             if speech:
                 self._capture_speech_ms += self.opts.turn.frame_ms
             # (after the endpoint, while an interrupted reply drains, later audio is not this utterance)
-            self._capture.append(clean)
+            cf = ne if self._cap_ne else clean
+            self._capture.append(cf)
             if self._streaming_stt:
-                self._stream_buf.append(clean)
+                self._stream_buf.append(cf)
                 if len(self._stream_buf) >= 4:  # hand 40 ms at a time to the decoder thread
                     self._stream_submit()
         self._handle(self.sm.on_frame(speech, now))
@@ -432,7 +469,11 @@ class VoiceSession:
             if isinstance(a, UtteranceStarted):
                 self._cur_onset = a.start_time
                 self._capture_speech_ms = 0.0
-                self._capture = [f for (t, f) in self._ring if t >= a.start_time - self.opts.preroll_ms / 1000.0 - 0.005]
+                # R3-04: a barge-in candidate is transcribed from the linear near-end estimate (AEC3's
+                # suppressor garbles a quiet user during double talk); after the pause it is the raw mic
+                self._cap_ne = self._lin is not None and self.sm.state is State.BARGE_CHECK
+                self._capture = [(r[2] if self._cap_ne else r[1]) for r in self._ring
+                                 if r[0] >= a.start_time - self.opts.preroll_ms / 1000.0 - 0.005]
                 se = self._stream_engine()
                 if se is not None:
                     self._stt_pool.submit(se.begin)
@@ -491,6 +532,10 @@ class VoiceSession:
                 self._enqueue_speech("Okay, stopped.", self._gen, status=True)
             elif isinstance(a, PausePlayback):
                 self._event("barge_check")
+                if self._lin is not None:
+                    lin = self._lin
+                    self.dbg("nearend", ratio_db=round(lin.echo_ratio_db, 1), coherence=round(lin.coherence, 3),
+                             adapted=lin.adapted, trusted=lin.trusted)
                 # acoustic echo check only makes sense if Claude was actually audible when we paused
                 # (also between two sentences: the TTS gap is not silence for the echo path)
                 playing = self.audio is not None and (self.audio.playback.is_playing
@@ -570,6 +615,10 @@ class VoiceSession:
                  ratio=round(ratio, 3), base=round(base, 3))
         return ratio < self.opts.aec_echo_norm_ratio and not not_cancelling, ratio, not_cancelling
 
+    def _nearend_ms(self, onset: float) -> float:
+        """Near-end speech (linear model, see process_frame) from just before the onset on."""
+        return self.opts.turn.frame_ms * sum(1 for e in self._energy if e[0] >= onset - 0.05 and e[5])
+
     async def _transcribe(self, utt_id: int, audio: np.ndarray, onset: float | None = None) -> None:
         loop = asyncio.get_running_loop()
         if self.stt is None or len(audio) < SR // 10:
@@ -640,11 +689,17 @@ class VoiceSession:
                 # was just played OR speech stopped when playback paused). Fallback when AEC is not
                 # cancelling: AEC-off style text check, never vetoing an interrupt word.
                 low, ratio, not_cancelling = self._aec_votes(onset)
+                # R3-04: near-end speech heard by the linear model (logged; it is not a vote, because
+                # clock drift between output and input can make the model leak echo for a while)
+                ne_ms = self._nearend_ms(onset)
                 self.echo.note_playback(now)
                 m = self.echo.check(text, now, onset=onset, audible=True)
                 # speech that went on after playback paused is a user unless the text really matches
                 continued = barge and self._post_pause_speech_ms >= self.opts.echo_post_pause_min_speech_ms
-                tm = m.is_echo if continued else m.score >= self.opts.echo_weak_threshold
+                # (continued is measured once the reference itself has been silent for echo_post_pause_s,
+                # so echo cannot produce it: the text must then match at the full echo threshold, not
+                # the lower "garbled while playing" one)
+                tm = (m.score >= self.opts.echo_threshold) if continued else m.score >= self.opts.echo_weak_threshold
                 interrupt = starts_with_interrupt_word(text)
                 if low:
                     echo_vote = tm or stopped
@@ -655,7 +710,7 @@ class VoiceSession:
                     reject = "echo"
                 self._event("echo" if reject else "aec_votes",
                             f"{text.strip()!r} residual_ratio={ratio:.2f} low={low} text={m.score:.2f}"
-                            f" not_cancelling={not_cancelling}"
+                            f" not_cancelling={not_cancelling} nearend_ms={ne_ms:.0f}"
                             + (f" post_pause_speech={self._post_pause_speech_ms:.0f}ms" if barge else ""))
         audible_now = self._pause_t is not None or audible
         if self.sm.state is State.BARGE_CHECK:

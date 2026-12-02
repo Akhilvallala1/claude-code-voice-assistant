@@ -33,6 +33,10 @@ class EnergyVAD:
     def reset(self) -> None:
         pass
 
+    def clone(self) -> EnergyVAD:
+        """An independent instance with the same settings (R3-04 near-end VAD)."""
+        return EnergyVAD(self.threshold)
+
 
 FakeVAD = EnergyVAD
 
@@ -58,6 +62,7 @@ class SherpaVAD:
                  provider: str = "cpu", num_threads: int = 1, sample_rate: int = 16000) -> None:
         import sherpa_onnx
 
+        self._args = (model_path, family, threshold, provider, num_threads, sample_rate)
         cfg = sherpa_onnx.VadModelConfig()
         if family == "ten":
             cfg.ten_vad.model = model_path
@@ -92,3 +97,7 @@ class SherpaVAD:
         self._vad.reset()
         self._buf = np.zeros(0, dtype=np.float32)
         self._last = False
+
+    def clone(self) -> SherpaVAD:
+        """An independent instance (own model state) with the same settings (R3-04 near-end VAD)."""
+        return SherpaVAD(*self._args)
