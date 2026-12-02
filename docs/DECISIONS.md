@@ -98,3 +98,20 @@ Push-to-talk is a terminal **toggle** (Enter to start, Enter to send). A portabl
 - `/talk` uses `claude-talk from-talk --cwd DIR`; because Claude Code's allowed-tools rule is a prefix match, the subcommand itself rejects every other argument. Under `CLAUDECODE` all bypass flags are refused with no TTY override (owner decision, stricter than QA's suggestion).
 - NF-15 triage: the QA FAIL was the criterion, not the product. In the failing run the barge check began at 51.48 s while only the "On it." tool cue was playing, playback was paused, the reply's three sentences were enqueued at 52.05 s and synthesized into the PAUSED buffer (nothing audible), and the third sentence's synthesis started at 53.60 s and had its chunk dropped after the barge-in was accepted at 53.94 s. The criterion compared the synthesis START with the interrupt time, so it counted a correctly discarded in-flight sentence of the interrupted turn. It now compares the drop time, and additionally fails if any playout burst starts inside a barge check.
 - CT-08 remains open: no macOS hardware here; needs a `--debug-log` run on a Mac that reproduces the 8 s hang.
+
+## 12. Near-end (quiet user) detection with AEC on (R3-04, 0.1.4)
+
+AEC3's non-linear suppressor removes much of a quiet user's voice during double talk, so the VAD on its output
+rarely saw a 300 ms run and STT got garbled text. We run a linear echo model (`audio/nearend.py`, PBFDAF,
+~0.2 ms per 10 ms frame) on the same frames and use its residual (mic minus linear echo estimate) for a second
+VAD during playback and for the barge-in candidate's STT. Measured (offline and on captured harness frames):
+the residual keeps the user (correlation with the clean user > 0.9 even 16 dB under the echo) and gives
+correct transcripts where AEC3 output gives none. Its in-playback discrimination is weak: the residual/echo
+ratio separates a -10 dB user from echo by only ~5-7 dB, and clock drift between output and input (the FIFO
+reference loses a frame every few seconds) makes the model leak echo for ~1 s after each shift. Reference
+coherence (mic vs echo estimate) is equivalent to that ratio, and residual-vs-echo coherence did not separate
+drift from a talker. So the near-end path is only a trigger and a better STT signal; the decision keeps the
+R3-04 rule (echo = looks-like-echo AND (text match OR stopped)). What made it robust: "post-pause speech" is
+counted only once the reference has been silent for 0.4 s (per frame, sample-aligned) and the near-end VAD is
+restarted after the echo leaves (Silero otherwise holds "speech" for 100-500 ms of pure noise).
+
